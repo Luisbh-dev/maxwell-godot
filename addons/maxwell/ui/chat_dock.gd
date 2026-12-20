@@ -88,6 +88,10 @@ func _ready() -> void:
 	_agent.compaction_started.connect(_on_compaction_started)
 	_agent.compaction_finished.connect(_on_compaction_finished)
 	_agent.activity_changed.connect(_on_activity_changed)
+	# Save after every step, not only at the end of a turn, so closing the
+	# editor in the middle of a task does not lose the conversation.
+	_agent.message_finished.connect(func(_message: Dictionary) -> void: _save_chat())
+	_agent.tool_finished.connect(func(_id: String, _tool: String, _result: String) -> void: _save_chat())
 
 	_quota_request = HTTPRequest.new()
 	_quota_request.timeout = 15.0
@@ -582,7 +586,7 @@ func _on_reasoning_delta(text: String) -> void:
 		_thinking_button.flat = true
 		_thinking_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		_thinking_button.text = "Thinking…"
-		_thinking_button.tooltip_text = "Show or hide the model's reasoning"
+		_thinking_button.tooltip_text = "Click to show or hide the model's reasoning"
 		_thinking_button.add_theme_color_override("font_color", _dim)
 		_log.add_child(_thinking_button)
 		_thinking_label = Label.new()
@@ -592,7 +596,11 @@ func _on_reasoning_delta(text: String) -> void:
 		_thinking_label.visible = false
 		_log.add_child(_thinking_label)
 		var label := _thinking_label
-		_thinking_button.pressed.connect(func() -> void: label.visible = not label.visible)
+		var button := _thinking_button
+		_set_fold_arrow(button, false)
+		_thinking_button.pressed.connect(func() -> void:
+			label.visible = not label.visible
+			_set_fold_arrow(button, label.visible))
 		_thinking_text = ""
 	_thinking_text += text
 	_thinking_dirty = true
@@ -611,9 +619,22 @@ func _on_message_finished(_message: Dictionary) -> void:
 	if _answer_label:
 		_answer_label.text = Markdown.to_bbcode(_answer_text.strip_edges(), _accent)
 	if _thinking_button:
-		_thinking_button.text = "Thought for a moment  ▸"
+		_thinking_button.text = "Thought for a moment"
 		_thinking_label.text = _thinking_text.strip_edges()
 	_end_stream_widgets()
+
+
+## Puts the tree-style arrow on a row that can be unfolded: pointing right
+## when closed, down when open.
+func _set_fold_arrow(button: Button, open: bool) -> void:
+	var editor_theme := EditorInterface.get_editor_theme()
+	var icon_name := "GuiTreeArrowDown" if open else "GuiTreeArrowRight"
+	if editor_theme and editor_theme.has_icon(icon_name, "EditorIcons"):
+		button.icon = editor_theme.get_icon(icon_name, "EditorIcons")
+		button.add_theme_color_override("icon_normal_color", _dim)
+	else:
+		var caption := button.text.trim_prefix("▾ ").trim_prefix("▸ ")
+		button.text = ("▾ " if open else "▸ ") + caption
 
 
 func _end_stream_widgets() -> void:

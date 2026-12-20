@@ -177,6 +177,14 @@ func _shoot(base_url: String, out_dir: String) -> void:
 			return
 		for i in 20:
 			await get_tree().process_frame
+		# Unfold the first reasoning block, to check its arrow and text.
+		for child in dock.get("_log").get_children():
+			if child is Button and "Thought" in child.text:
+				child.pressed.emit()
+				break
+		print("SHOT saved mid-turn=%s" % FileAccess.file_exists(dock.call("_chat_file", dock.get("_chat_id"))))
+		for i in 5:
+			await get_tree().process_frame
 		await _save_shot(dock, out_dir.path_join("approval.png"))
 		agent.config_override["auto_approve"] = true
 		agent.resolve_approval(true))
