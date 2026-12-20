@@ -5,6 +5,8 @@ const http = require("http");
 
 const port = Number(process.argv[2] || 8765);
 let step = 0;
+let failNext = 0;
+const stats = { images: 0, editorState: false, retried: 0 };
 
 const PLAYER_SCRIPT = 'extends Sprite2D\n\n@export var speed: float = 200.0\n\n\nfunc _process(delta: float) -> void:\n\tposition.x += speed * delta\n';
 
@@ -55,6 +57,8 @@ const STEPS = [
       call(10, "call_c11", "instantiate_scene", { parent_path: ".", scene_path: "res://_selftest/coin.tscn", name: "Coin1" }),
       call(11, "call_c12", "save_scene", {}),
       call(12, "call_c13", "get_game_output", { wait_seconds: 0 }),
+      call(13, "call_c14", "web_search", { query: "Godot 4 CharacterBody2D" }),
+      call(14, "call_c15", "capture_view", { view: "editor" }),
     ],
   },
   { content: "Listo: creé **Player** con `speed` — ¡a jugar! ñ€😀\n\n```gdscript\nvar a := [1, 2]\n```\n" },
@@ -71,8 +75,20 @@ function validate(body) {
   for (const m of messages) {
     if (m.role === "assistant") {
       if (pending.size) problems.push("assistant message before tool results: " + [...pending]);
+      if (typeof m.content !== "string") problems.push("assistant content is not a string");
       for (const c of m.tool_calls || []) pending.add(c.id);
       if (m.tool_calls && !m.reasoning_content) problems.push("assistant tool message lost reasoning_content");
+    } else if (m.role === "user") {
+      if (pending.size) problems.push("user message before tool results: " + [...pending]);
+      if (Array.isArray(m.content)) {
+        for (const part of m.content) {
+          if (part.type === "image_url") {
+            if (!/^data:image\/jpeg;base64,\/9j\//.test(part.image_url.url)) problems.push("image is not a base64 JPEG");
+            else stats.images += 1;
+          }
+        }
+      } else if (typeof m.content !== "string") problems.push("user content is neither text nor parts");
+      else if (m.content.includes("<editor_state>")) stats.editorState = true;
     } else if (m.role === "tool") {
       if (!pending.delete(m.tool_call_id)) problems.push("tool result without a call: " + m.tool_call_id);
       if (typeof m.content !== "string") problems.push("tool content is not a string");
@@ -128,7 +144,26 @@ http
       }
       if (req.url === "/reset") {
         step = 0;
+        failNext = 0;
+        stats.images = 0;
+        stats.editorState = false;
+        stats.retried = 0;
         return res.end("ok");
+      }
+      if (req.url === "/fail-next") {
+        failNext = 1;
+        return res.end("ok");
+      }
+      if (req.url === "/stats") {
+        return res.end(JSON.stringify(stats));
+      }
+      if (req.url === "/v1/coding_plan/search") {
+        if (req.headers.authorization !== "Bearer test-key") {
+          res.writeHead(401);
+          return res.end("{}");
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ organic: [{ title: "Mock result for " + JSON.parse(raw).q, link: "https://example.com/doc", snippet: "move_and_slide() uses velocity.", date: "Jan 1, 2026" }], base_resp: { status_code: 0, status_msg: "success" } }));
       }
       if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
         res.writeHead(404);
@@ -137,6 +172,12 @@ http
       if (req.headers.authorization !== "Bearer test-key") {
         res.writeHead(401, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: { message: "invalid api key", type: "authentication_error" } }));
+      }
+      if (failNext > 0) {
+        failNext -= 1;
+        stats.retried += 1;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ error: { message: "overloaded" } }));
       }
       let body;
       try {

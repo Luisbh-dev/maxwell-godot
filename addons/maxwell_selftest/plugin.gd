@@ -6,6 +6,7 @@ extends EditorPlugin
 
 const Agent := preload("res://addons/maxwell/core/agent.gd")
 const Markdown := preload("res://addons/maxwell/ui/markdown.gd")
+const Tools := preload("res://addons/maxwell/core/tools.gd")
 
 const TEST_DIR := "res://_selftest"
 
@@ -57,6 +58,34 @@ func _live(model: String) -> void:
 	_agent.failed.connect(func(error: String) -> void: _errors.append(error))
 	_agent.usage_updated.connect(func(usage: Dictionary) -> void: _usage = usage)
 	var started := Time.get_ticks_msec()
+	var last_activity := [""]
+	_agent.activity_changed.connect(func(text: String) -> void:
+		var kind := text.get_slice("…", 0).get_slice(" (", 0)
+		if kind != last_activity[0]:
+			last_activity[0] = kind
+			print("  [%5.1fs] %s" % [(Time.get_ticks_msec() - started) / 1000.0, text]))
+	if OS.get_environment("MAXWELL_LIVE_TASK") == "vision":
+		_agent.send("Create a scene res://_selftest/look.tscn with a Control root named Screen. Add a ColorRect called Box, 300x150 at position (80, 60), pure red, and a Label called Title at (80, 240) with the text HELLO MAXWELL. Save it. Then take a picture of the scene and tell me exactly what you see in it (colors and any text). Finally search the web for the Godot 4 Label class documentation and give me the first link.")
+		await _agent.turn_finished
+		_check(_errors.is_empty(), "errors: %s" % str(_errors))
+		var images := 0
+		for message in _agent.get_history():
+			if typeof(message.get("content")) == TYPE_ARRAY:
+				images += 1
+		_check(images == 1, "expected one screenshot message, got %d" % images)
+		_check("red" in _content.to_lower() and "HELLO MAXWELL" in _content and "http" in _content, "the reply does not describe the picture or give a link")
+		for message in _agent.get_history():
+			if typeof(message.get("content")) == TYPE_ARRAY:
+				var url: String = message["content"][1]["image_url"]["url"]
+				var out := FileAccess.open(OS.get_environment("MAXWELL_SHOT_DIR").path_join("capture_scene.jpg"), FileAccess.WRITE)
+				out.store_buffer(Marshalls.base64_to_raw(url.get_slice(",", 1)))
+				out.close()
+		print("  usage: %s, seconds: %.1f" % [str(_usage), (Time.get_ticks_msec() - started) / 1000.0])
+		print("  reply: %s" % _content.strip_edges().right(700).replace("\n", " | "))
+		_wipe()
+		print("LIVE %s vision %s" % [model, "PASS" if _failures.is_empty() else "FAIL: " + str(_failures)])
+		get_tree().quit(0 if _failures.is_empty() else 1)
+		return
 	_agent.send("Build a tiny test in res://_selftest: a scene live.tscn with a Node2D root named Main containing a CharacterBody2D called Hero with a 32x32 rectangle collision shape. Create input actions move_left (A) and move_right (D). Write hero.gd so Hero moves horizontally with those actions and prints HERO_READY when it starts, and attach it. Save the scene, run it, check the game output to confirm HERO_READY was printed and there are no errors, then stop the game.")
 	await _agent.turn_finished
 
@@ -140,7 +169,7 @@ func _shoot(base_url: String, out_dir: String) -> void:
 	for i in 20:
 		await get_tree().process_frame
 	await _save_shot(dock, out_dir.path_join("restored.png"))
-	print("SHOT restore=%s rows before=%d after=%d history=%d" % [restored, rows_before, dock.get("_log").get_child_count(), agent.get_history().size()])
+	print("SHOT restore=%s rows before=%d after=%d history=%d stats=%s" % [restored, rows_before, dock.get("_log").get_child_count(), agent.get_history().size(), await _mock_get(base_url, "/stats")])
 	dock.call("_on_new_chat")
 	ProjectSettings.clear("input/selftest_jump")
 	var restore := FileAccess.open("res://project.godot", FileAccess.WRITE)
@@ -185,7 +214,10 @@ func _run(base_url: String) -> void:
 	await _agent.turn_finished
 
 	_check(_errors.is_empty(), "turn reported errors: %s" % str(_errors))
-	_check(_results.size() == 27, "expected 27 tool results, got %d" % _results.size())
+	_check(_results.size() == 29, "expected 29 tool results, got %d" % _results.size())
+	_check("Mock result for Godot 4 CharacterBody2D" in _result("call_c14") and "https://example.com/doc" in _result("call_c14"), "web_search: %s" % _result("call_c14"))
+	_check("without a window" in _result("call_c15"), "capture_view when headless: %s" % _result("call_c15"))
+	_check("\"editorState\":true" in await _mock_get(base_url, "/stats"), "the editor state block was not sent")
 	_check("Maxwell Dev" in _result("call_a1"), "get_project_info: %s" % _result("call_a1"))
 	_check(_result("call_a2").begins_with("Created and opened"), "create_scene: %s" % _result("call_a2"))
 	_check("parses without errors" in _result("call_a3"), "write_file: %s" % _result("call_a3"))
@@ -233,6 +265,15 @@ func _run(base_url: String) -> void:
 	_check("[sub_resource type=\"RectangleShape2D\"" in saved and "size = Vector2(32, 64)" in saved, "shape resource was not saved:\n%s" % saved)
 	_check("[connection signal=\"body_entered\" from=\"Group/Trigger\" to=\"Player\" method=\"_on_zone_body_entered\"]" in saved, "connection was not saved:\n%s" % saved)
 	_check("[node name=\"Coin1\" parent=\".\"" in saved and "instance=ExtResource(" in saved, "instance was not saved:\n%s" % saved)
+
+	# Reverting the turn's file changes.
+	var changed := Tools.checkpoint_files()
+	_check(changed.size() == 4 and TEST_DIR + "/player.gd" in changed and TEST_DIR + "/level.tscn" in changed, "checkpoint files: %s" % str(changed))
+	var reverted := Tools.revert_checkpoint()
+	_check(reverted.size() == 4 and not FileAccess.file_exists(TEST_DIR + "/player.gd") and not FileAccess.file_exists(TEST_DIR + "/coin.tscn"), "revert left files behind: %s" % str(reverted))
+	_agent.send("x")
+	_check(Tools.checkpoint_files().is_empty(), "a new turn did not start a new checkpoint")
+	_agent.stop()
 
 	var bbcode := Markdown.to_bbcode(_content)
 	_check("[b]Player[/b]" in bbcode and "[code]speed[/code]" in bbcode and "var a := [lb]1, 2]" in bbcode, "markdown: %s" % bbcode)
@@ -293,6 +334,36 @@ func _run(base_url: String) -> void:
 	await reject_agent.turn_finished
 	_check(_errors.is_empty(), "turn after manual compaction failed: %s" % str(_errors))
 
+	# --- Ask mode is read-only ---------------------------------------------
+	await _mock_reset(base_url)
+	_wipe()
+	reject_agent.reset()
+	_errors.clear()
+	_results.clear()
+	ProjectSettings.clear("input/selftest_jump")  # Left over from the turns above.
+	reject_agent.config_override["mode"] = "ask"
+	reject_agent.send("What is in this project?")
+	await reject_agent.turn_finished
+	_check(_errors.is_empty(), "ask turn failed: %s" % str(_errors))
+	_check("Ask mode" in _result("call_a2") and "Ask mode" in _result("call_c9"), "ask mode let a change through: %s" % _result("call_a2"))
+	_check("Maxwell Dev" in _result("call_a1"), "ask mode blocked a read: %s" % _result("call_a1"))
+	_check(not DirAccess.dir_exists_absolute(TEST_DIR) and not ProjectSettings.has_setting("input/selftest_jump"), "ask mode changed the project")
+	reject_agent.config_override["mode"] = "agent"
+
+	# --- A temporary server error is retried -------------------------------
+	await _mock_reset(base_url)
+	await _mock_get(base_url, "/fail-next")
+	reject_agent.reset()
+	_errors.clear()
+	var retry_notices := [0]
+	reject_agent.activity_changed.connect(func(text: String) -> void:
+		if "trying again" in text:
+			retry_notices[0] += 1)
+	reject_agent.send("Make me a player.")
+	await reject_agent.turn_finished
+	_check(_errors.is_empty() and retry_notices[0] == 1, "retry: errors=%s notices=%d" % [str(_errors), retry_notices[0]])
+	_check("\"retried\":1" in await _mock_get(base_url, "/stats"), "the mock did not see the retry")
+
 	# --- A bad key ----------------------------------------------------------
 	reject_agent.reset()
 	_errors.clear()
@@ -333,11 +404,16 @@ func _check(condition: bool, message: String) -> void:
 
 
 func _mock_reset(base_url: String) -> void:
+	await _mock_get(base_url, "/reset")
+
+
+func _mock_get(base_url: String, path: String) -> String:
 	var request := HTTPRequest.new()
 	add_child(request)
-	request.request(base_url.trim_suffix("/v1") + "/reset")
-	await request.request_completed
+	request.request(base_url.trim_suffix("/v1") + path)
+	var response: Array = await request.request_completed
 	request.queue_free()
+	return (response[3] as PackedByteArray).get_string_from_utf8()
 
 
 func _wipe() -> void:

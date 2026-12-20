@@ -36,6 +36,8 @@ const DEFAULTS := {
 	"context_window": 200000,
 	"auto_approve": false,
 	"max_output_tokens": 0,
+	"mode": "agent",
+	"web_search": true,
 }
 
 
@@ -69,6 +71,8 @@ static func get_config() -> Dictionary:
 		"context_window": context_budget(str(get_value("model"))),
 		"auto_approve": bool(get_value("auto_approve")),
 		"max_output_tokens": int(get_value("max_output_tokens")),
+		"mode": str(get_value("mode")),
+		"web_search": bool(get_value("web_search")),
 	}
 
 

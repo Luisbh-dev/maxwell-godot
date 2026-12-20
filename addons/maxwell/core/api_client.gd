@@ -10,10 +10,18 @@ signal reasoning_delta(text: String)
 ## `message` is the complete assistant message, ready to append to the history.
 signal completed(message: Dictionary, usage: Dictionary, finish_reason: String)
 signal failed(error: String)
+## A tool call is being written by the model: its name and how many
+## characters of arguments have arrived so far.
+signal tool_call_progress(tool_name: String, argument_chars: int)
+
+## HTTP status of the last response, 0 if the server was never reached.
+var last_status_code := 0
+## True once any part of the answer has been streamed out.
+var streamed_anything := false
 
 enum State { IDLE, CONNECTING, REQUESTING, READING }
 
-const IDLE_TIMEOUT_SEC := 180.0
+const IDLE_TIMEOUT_SEC := 120.0
 
 var _http: HTTPClient
 var _state: State = State.IDLE
@@ -59,6 +67,8 @@ func start(base_url: String, api_key: String, payload: Dictionary) -> void:
 	_raw = ""
 	_saw_event = false
 	_response_code = 0
+	last_status_code = 0
+	streamed_anything = false
 	_content = ""
 	_reasoning = ""
 	_tool_calls = []
@@ -109,6 +119,7 @@ func _process(_delta: float) -> void:
 		State.REQUESTING:
 			if status == HTTPClient.STATUS_BODY or status == HTTPClient.STATUS_CONNECTED:
 				_response_code = _http.get_response_code()
+				last_status_code = _response_code
 				_state = State.READING
 				_touch()
 				if status == HTTPClient.STATUS_CONNECTED:
@@ -183,11 +194,13 @@ func _handle_event(event: Dictionary) -> void:
 	var reasoning: Variant = delta.get("reasoning_content")
 	if typeof(reasoning) == TYPE_STRING and not reasoning.is_empty():
 		_reasoning += reasoning
+		streamed_anything = true
 		reasoning_delta.emit(reasoning)
 
 	var content: Variant = delta.get("content")
 	if typeof(content) == TYPE_STRING and not content.is_empty():
 		_content += content
+		streamed_anything = true
 		content_delta.emit(content)
 
 	var calls: Variant = delta.get("tool_calls")
@@ -217,6 +230,8 @@ func _merge_tool_call(fragment: Dictionary) -> void:
 			call["function"]["name"] += fn["name"]
 		if typeof(fn.get("arguments")) == TYPE_STRING:
 			call["function"]["arguments"] += fn["arguments"]
+	streamed_anything = true
+	tool_call_progress.emit(call["function"]["name"], call["function"]["arguments"].length())
 
 
 func _finish() -> void:

@@ -17,6 +17,10 @@ var _model_picker: OptionButton
 var _effort_picker: OptionButton
 var _context_picker: OptionButton
 var _compact_button: Button
+var _mode_picker: OptionButton
+var _activity: Label
+var _web_search_check: CheckBox
+var _revert_button: Button
 var _scroll: ScrollContainer
 var _log: VBoxContainer
 var _status: Label
@@ -78,6 +82,7 @@ func _ready() -> void:
 	_agent.failed.connect(_on_failed)
 	_agent.compaction_started.connect(_on_compaction_started)
 	_agent.compaction_finished.connect(_on_compaction_finished)
+	_agent.activity_changed.connect(_on_activity_changed)
 
 	_quota_request = HTTPRequest.new()
 	_quota_request.timeout = 15.0
@@ -172,6 +177,13 @@ func _build_ui() -> void:
 	_compact_button.pressed.connect(_on_compact_pressed)
 	status_row.add_child(_compact_button)
 
+	_activity = Label.new()
+	_activity.add_theme_color_override("font_color", _accent)
+	_activity.add_theme_font_size_override("font_size", int(12 * _scale))
+	_activity.clip_text = true
+	_activity.visible = false
+	add_child(_activity)
+
 	var input_row := HBoxContainer.new()
 	add_child(input_row)
 
@@ -183,10 +195,21 @@ func _build_ui() -> void:
 	_input.gui_input.connect(_on_input_gui_input)
 	input_row.add_child(_input)
 
+	var side := VBoxContainer.new()
+	input_row.add_child(side)
+
+	_mode_picker = OptionButton.new()
+	_mode_picker.add_item("Agent")
+	_mode_picker.add_item("Ask")
+	_mode_picker.tooltip_text = "Agent: Maxwell can change your project (asking first unless you turned approvals off).\nAsk: read-only. It can look at the project and answer, but not change anything."
+	_mode_picker.item_selected.connect(_on_mode_selected)
+	side.add_child(_mode_picker)
+
 	_send = Button.new()
 	_send.text = "Send"
+	_send.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_send.pressed.connect(_on_send_pressed)
-	input_row.add_child(_send)
+	side.add_child(_send)
 
 
 func _set_icon(button: Button, icon_name: String, fallback_text: String) -> void:
@@ -248,6 +271,11 @@ func _build_settings_dialog() -> void:
 	_max_tokens_spin.tooltip_text = "0 uses the model's default. Thinking tokens count toward this limit."
 	grid.add_child(_max_tokens_spin)
 
+	grid.add_child(_caption("Web search"))
+	_web_search_check = CheckBox.new()
+	_web_search_check.text = "Let Maxwell search the web (needs an M Plan key)"
+	grid.add_child(_web_search_check)
+
 	grid.add_child(_caption("Approvals"))
 	_auto_approve_check = CheckBox.new()
 	_auto_approve_check.text = "Let Maxwell change files and scenes without asking"
@@ -291,6 +319,7 @@ func _open_settings() -> void:
 	_custom_model_edit.text = str(Settings.get_value("custom_model"))
 	_max_tokens_spin.value = int(Settings.get_value("max_output_tokens"))
 	_auto_approve_check.button_pressed = bool(Settings.get_value("auto_approve"))
+	_web_search_check.button_pressed = bool(Settings.get_value("web_search"))
 	_settings_dialog.popup_centered()
 
 
@@ -305,6 +334,7 @@ func _save_settings() -> void:
 	Settings.set_value("custom_model", _custom_model_edit.text.strip_edges())
 	Settings.set_value("max_output_tokens", int(_max_tokens_spin.value))
 	Settings.set_value("auto_approve", _auto_approve_check.button_pressed)
+	Settings.set_value("web_search", _web_search_check.button_pressed)
 	_refresh_pickers()
 	_refresh_quota()
 	if not _agent.has_history():
@@ -330,7 +360,17 @@ func _refresh_pickers() -> void:
 			ids.append(extra)
 	_model_picker.select(maxi(ids.find(current), 0))
 	_effort_picker.select(maxi(Settings.EFFORTS.find(str(Settings.get_value("reasoning_effort"))), 0))
+	_mode_picker.select(1 if str(Settings.get_value("mode")) == "ask" else 0)
 	_refresh_context_picker()
+
+
+func _on_mode_selected(index: int) -> void:
+	Settings.set_value("mode", "ask" if index == 1 else "agent")
+
+
+func _on_activity_changed(text: String) -> void:
+	_activity.text = text
+	_activity.visible = not text.is_empty()
 
 
 ## Offers the context sizes the selected model accepts.
@@ -376,6 +416,8 @@ func _show_welcome() -> void:
 func _on_new_chat() -> void:
 	_agent.reset()
 	_agent.session_allowed.clear()
+	Tools.begin_checkpoint()
+	_revert_button = null
 	_clear_log()
 	_last_usage = {}
 	_update_status()
@@ -423,6 +465,11 @@ func _set_busy(busy: bool) -> void:
 	_effort_picker.disabled = busy
 	_context_picker.disabled = busy
 	_compact_button.disabled = busy
+	_mode_picker.disabled = busy
+	if busy and _revert_button:
+		# A new turn starts a new checkpoint; the old one can no longer be undone.
+		_revert_button.queue_free()
+		_revert_button = null
 
 
 func _on_reasoning_delta(text: String) -> void:
@@ -615,9 +662,38 @@ func _on_turn_finished() -> void:
 			row["button"].add_theme_color_override("font_color", _dim)
 	_end_stream_widgets()
 	_set_busy(false)
+	_offer_revert()
 	_update_status()
 	_save_chat()
 	_refresh_quota()
+
+
+## After a turn that changed files, offers to put them back as they were.
+func _offer_revert() -> void:
+	var files := Tools.checkpoint_files()
+	if files.is_empty():
+		return
+	_revert_button = Button.new()
+	_revert_button.flat = true
+	_revert_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_revert_button.text = "↶  Revert file changes (%d file%s)" % [files.size(), "" if files.size() == 1 else "s"]
+	_revert_button.tooltip_text = "Put these files back the way they were before this turn:\n%s\n\nScene edits (nodes, properties) are undone with Ctrl+Z instead." % "\n".join(files)
+	_revert_button.add_theme_color_override("font_color", _dim)
+	_revert_button.pressed.connect(_on_revert_pressed)
+	_log.add_child(_revert_button)
+
+
+func _on_revert_pressed() -> void:
+	if _agent.is_busy():
+		return
+	var reverted := Tools.revert_checkpoint()
+	if _revert_button:
+		_revert_button.queue_free()
+		_revert_button = null
+	if reverted.is_empty():
+		return
+	_agent.add_note("Note from the editor: the user reverted the file changes of your previous turn, so these files are back to how they were before it (files it created are gone): %s." % ", ".join(reverted))
+	_add_note("Reverted %d file%s: %s" % [reverted.size(), "" if reverted.size() == 1 else "s", ", ".join(reverted)], _dim)
 
 
 # --- Message widgets --------------------------------------------------------
@@ -765,9 +841,14 @@ func _save_chat() -> void:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		return
+	# Screenshots are dropped from the saved copy to keep the file small.
+	var messages: Array = _agent.get_history()
+	for message in messages:
+		if typeof(message.get("content")) == TYPE_ARRAY:
+			message["content"] = _agent.text_of(message["content"]).replace("[image]", "[a screenshot that is no longer available]")
 	file.store_string(JSON.stringify({
 		"version": 1,
-		"messages": _agent.get_history(),
+		"messages": messages,
 		"context_tokens": _agent.context_tokens(),
 	}))
 	file.close()
@@ -789,11 +870,13 @@ func _restore_chat() -> bool:
 	_agent.set_history(messages, int(parsed.get("context_tokens", 0)))
 
 	for message in _agent.get_history():
-		var content := str(message.get("content", "")).strip_edges()
+		var content: String = _agent.visible_text(message.get("content")).strip_edges()
 		match message["role"]:
 			"user":
 				if content.begins_with(_agent.SUMMARY_HEADER.strip_edges()):
 					_add_note("The earlier conversation was compacted into a summary.", _dim)
+				elif content.begins_with("[Screenshot"):
+					pass  # The capture_view row above already shows it happened.
 				else:
 					_add_user_message(content)
 			"assistant":

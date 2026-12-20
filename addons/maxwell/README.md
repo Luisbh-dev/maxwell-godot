@@ -28,8 +28,14 @@ dependencies and adds nothing to your exported game.
   class in the engine you are running, instead of guessing from memory.
 - **Run and debug**: run the main scene or any other scene, then read what the
   game printed and its errors with script and line, and fix what it finds.
-- **Editor awareness**: it knows which scene and script you have open and
-  which nodes are selected.
+- **Sight**: it can render the open scene the way the game would frame it, or
+  take a screenshot of the editor, and look at the picture to check layout,
+  sizes and colors instead of assuming.
+- **Web search**: with an M Plan key it can search the web when the class
+  reference is not enough, for example for an error message or a how-to.
+- **Editor awareness**: it knows which scene and script you have open, which
+  nodes are selected, where your cursor is and what code you have selected, so
+  "fix this" works.
 - **Conversations that last**: the chat is saved per project and comes back
   when you reopen the editor.
 
@@ -51,6 +57,13 @@ much of your allowance is used.
 Anything that changes your project is shown to you first, with the file
 content or the diff, and waits for **Allow** or **Reject**. You can allow a
 tool for the rest of the chat, or turn approvals off in the settings.
+
+After a turn that changed files, a **Revert file changes** button puts them
+back exactly as they were. Scene edits are undone with Ctrl+Z.
+
+Switch the picker next to the Send button from **Agent** to **Ask** for a
+read-only assistant: it can look at the project and answer or propose, but it
+is not given any tool that changes something.
 
 Maxwell only touches files inside `res://`, and cannot modify its own addon
 folder or `.godot/`.
@@ -96,10 +109,18 @@ to DeepSeek; MiniMax models always think, so they use `low` instead.
 In the settings you can also add another model ID, switch to the US endpoint
 (pay-as-you-go keys only) or enter a custom base URL.
 
+## Project instructions
+
+Create a `MAXWELL.md` file in the root of your project to tell Maxwell how you
+work: naming and folder conventions, the architecture of the game, things it
+should never touch. It is read at the start of every request.
+
 ## Privacy
 
-To do its job Maxwell sends the conversation, and the contents of the files
-and scenes it reads, to the MiniMax API endpoint you configured. Nothing is
+To do its job Maxwell sends the conversation, the contents of the files and
+scenes it reads, the pictures it takes and its web search queries to the
+MiniMax API endpoint you configured. Web search can be turned off in the
+settings. Nothing is
 sent anywhere else, and nothing is sent until you send a message.
 
 ## Development
