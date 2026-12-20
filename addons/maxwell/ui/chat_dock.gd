@@ -21,6 +21,11 @@ var _mode_picker: OptionButton
 var _activity: Label
 var _web_search_check: CheckBox
 var _revert_button: Button
+var _history_button: MenuButton
+var _key_prompt: Control
+var _key_prompt_edit: LineEdit
+## Id of the conversation on screen; also its file name on disk.
+var _chat_id := ""
 var _scroll: ScrollContainer
 var _log: VBoxContainer
 var _status: Label
@@ -92,7 +97,10 @@ func _ready() -> void:
 	_build_ui()
 	_build_settings_dialog()
 	_refresh_pickers()
-	if not _restore_chat():
+	_migrate_single_chat()
+	var chats := _list_chats()
+	if chats.is_empty() or not _load_chat(chats[0]["id"]):
+		_chat_id = _new_chat_id()
 		_show_welcome()
 	_update_status()
 	_refresh_quota()
@@ -134,8 +142,16 @@ func _build_ui() -> void:
 	_context_picker.item_selected.connect(_on_context_selected)
 	header.add_child(_context_picker)
 
+	_history_button = MenuButton.new()
+	_history_button.flat = false
+	_history_button.tooltip_text = "Previous chats in this project"
+	_set_icon(_history_button, "History", "Chats")
+	_history_button.about_to_popup.connect(_fill_history_menu)
+	_history_button.get_popup().id_pressed.connect(_on_history_item)
+	header.add_child(_history_button)
+
 	var new_chat := Button.new()
-	new_chat.tooltip_text = "New chat"
+	new_chat.tooltip_text = "New chat. The current one stays in the history."
 	_set_icon(new_chat, "New", "New")
 	new_chat.pressed.connect(_on_new_chat)
 	header.add_child(new_chat)
@@ -281,8 +297,11 @@ func _build_settings_dialog() -> void:
 	_auto_approve_check.text = "Let Maxwell change files and scenes without asking"
 	grid.add_child(_auto_approve_check)
 
+	# A wrapping label with no width of its own asks for one word per line,
+	# which makes the dialog as tall as the screen. Give it a width.
 	var note := Label.new()
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	note.custom_minimum_size.x = 460 * _scale
 	note.add_theme_color_override("font_color", _dim)
 	note.text = "The key is saved in your editor settings on this computer, never inside the project. It is only sent to the endpoint above. You can also set the MINIMAX_API_KEY environment variable instead."
 	box.add_child(note)
@@ -320,7 +339,9 @@ func _open_settings() -> void:
 	_max_tokens_spin.value = int(Settings.get_value("max_output_tokens"))
 	_auto_approve_check.button_pressed = bool(Settings.get_value("auto_approve"))
 	_web_search_check.button_pressed = bool(Settings.get_value("web_search"))
-	_settings_dialog.popup_centered()
+	# Start from the smallest size that fits, so it never opens oversized.
+	_settings_dialog.reset_size()
+	_settings_dialog.popup_centered(Vector2i(int(500 * _scale), 0))
 
 
 func _save_settings() -> void:
@@ -340,6 +361,8 @@ func _save_settings() -> void:
 	if not _agent.has_history():
 		_clear_log()
 		_show_welcome()
+	elif not Settings.get_api_key().is_empty():
+		_remove_key_prompt()
 
 
 # --- Pickers ----------------------------------------------------------------
@@ -407,28 +430,102 @@ func _on_effort_selected(index: int) -> void:
 # --- Conversation -----------------------------------------------------------
 
 func _show_welcome() -> void:
-	if Settings.get_api_key().is_empty():
-		_add_note("Welcome to Maxwell. To get started, open the settings (the tools button above) and paste your MiniMax API key. A pay-as-you-go key or an M Plan key both work.", _accent)
+	if not _agent.has_api_key():
+		_show_key_prompt()
 	else:
 		_add_note("Maxwell is ready. It can read and edit your scripts and scenes, look up the class reference and run the project. Changes are shown to you for approval first.", _dim)
 
 
+## Starts an empty conversation. The one on screen is already saved and
+## stays in the history.
 func _on_new_chat() -> void:
+	_start_blank_chat()
+	_show_welcome()
+
+
+func _start_blank_chat() -> void:
 	_agent.reset()
 	_agent.session_allowed.clear()
 	Tools.begin_checkpoint()
 	_revert_button = null
+	_chat_id = _new_chat_id()
 	_clear_log()
 	_last_usage = {}
 	_update_status()
-	_show_welcome()
 	_set_busy(false)
-	_save_chat()
+
+
+## Asks for the API key right in the chat, so a new user does not have to
+## find the settings first.
+func _show_key_prompt() -> void:
+	if _key_prompt:
+		return
+	var panel := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(_accent, 0.12)
+	style.set_corner_radius_all(int(6 * _scale))
+	style.set_content_margin_all(10 * _scale)
+	panel.add_theme_stylebox_override("panel", style)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", int(8 * _scale))
+	panel.add_child(box)
+
+	var intro := Label.new()
+	intro.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	intro.text = "Welcome to Maxwell. Paste your MiniMax API key to get started. A pay-as-you-go key or an M Plan key both work."
+	box.add_child(intro)
+
+	var row := HBoxContainer.new()
+	box.add_child(row)
+	_key_prompt_edit = LineEdit.new()
+	_key_prompt_edit.secret = true
+	_key_prompt_edit.placeholder_text = "MiniMax API key"
+	_key_prompt_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_key_prompt_edit.text_submitted.connect(func(_text: String) -> void: _on_key_prompt_saved())
+	row.add_child(_key_prompt_edit)
+	var save := Button.new()
+	save.text = "Save"
+	save.pressed.connect(_on_key_prompt_saved)
+	row.add_child(save)
+
+	var hint := Label.new()
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.add_theme_color_override("font_color", _dim)
+	hint.add_theme_font_size_override("font_size", int(12 * _scale))
+	hint.text = "It is saved in your editor settings on this computer, never inside the project."
+	box.add_child(hint)
+	var link := LinkButton.new()
+	link.text = "Get a key at platform.minimax.io"
+	link.uri = KEY_URL
+	box.add_child(link)
+
+	_key_prompt = panel
+	_log.add_child(panel)
+
+
+func _on_key_prompt_saved() -> void:
+	var key := _key_prompt_edit.text.strip_edges()
+	if key.is_empty():
+		return
+	Settings.set_value("api_key", key)
+	_remove_key_prompt()
+	_add_note("Key saved. Maxwell is ready: it can read and edit your scripts and scenes, look up the class reference and run the project. Changes are shown to you for approval first.", _dim)
+	_refresh_quota()
+	_input.grab_focus()
+
+
+func _remove_key_prompt() -> void:
+	if _key_prompt:
+		_key_prompt.queue_free()
+	_key_prompt = null
+	_key_prompt_edit = null
 
 
 func _clear_log() -> void:
 	for child in _log.get_children():
 		child.queue_free()
+	_key_prompt = null
+	_key_prompt_edit = null
 	_tool_rows.clear()
 	_end_stream_widgets()
 
@@ -452,6 +549,12 @@ func _submit() -> void:
 	var text := _input.text.strip_edges()
 	if text.is_empty():
 		return
+	if not _agent.has_api_key():
+		# Keep what they typed; ask for the key first.
+		_show_key_prompt()
+		_key_prompt_edit.grab_focus()
+		return
+	_remove_key_prompt()
 	_input.text = ""
 	_add_user_message(text)
 	_stick_to_bottom = true
@@ -465,6 +568,7 @@ func _set_busy(busy: bool) -> void:
 	_effort_picker.disabled = busy
 	_context_picker.disabled = busy
 	_compact_button.disabled = busy
+	_history_button.disabled = busy
 	_mode_picker.disabled = busy
 	if busy and _revert_button:
 		# A new turn starts a new checkpoint; the old one can no longer be undone.
@@ -824,40 +928,131 @@ static func _format_quota(entry: Dictionary) -> String:
 	return text
 
 
-# --- Saved conversation -----------------------------------------------------
+# --- Saved conversations ----------------------------------------------------
 
-## The chat is kept per project in the editor's own data folder (.godot), so
-## it survives an editor restart and stays out of version control.
-static func _chat_path() -> String:
-	return EditorInterface.get_editor_paths().get_project_settings_dir().path_join("maxwell_chat.json")
+const MAX_CHATS_LISTED := 40
+const MENU_DELETE := 100000
+
+## Chats are kept per project in the editor's own data folder (.godot), one
+## file each, so they survive an editor restart and stay out of version control.
+static func _chats_dir() -> String:
+	return EditorInterface.get_editor_paths().get_project_settings_dir().path_join("maxwell_chats")
+
+
+static func _chat_file(id: String) -> String:
+	return _chats_dir().path_join(id + ".json")
+
+
+static func _new_chat_id() -> String:
+	return "%d_%04d" % [int(Time.get_unix_time_from_system()), randi() % 10000]
+
+
+## Versions before 0.4 kept a single chat in one file; bring it along.
+static func _migrate_single_chat() -> void:
+	var old := EditorInterface.get_editor_paths().get_project_settings_dir().path_join("maxwell_chat.json")
+	if not FileAccess.file_exists(old):
+		return
+	DirAccess.make_dir_recursive_absolute(_chats_dir())
+	DirAccess.rename_absolute(old, _chat_file(_new_chat_id()))
 
 
 func _save_chat() -> void:
-	var path := _chat_path()
-	if not _agent.has_history():
-		if FileAccess.file_exists(path):
-			DirAccess.remove_absolute(path)
+	if not _agent.has_history() or _chat_id.is_empty():
 		return
-	var file := FileAccess.open(path, FileAccess.WRITE)
+	DirAccess.make_dir_recursive_absolute(_chats_dir())
+	var file := FileAccess.open(_chat_file(_chat_id), FileAccess.WRITE)
 	if file == null:
 		return
 	# Screenshots are dropped from the saved copy to keep the file small.
 	var messages: Array = _agent.get_history()
+	var title := ""
 	for message in messages:
 		if typeof(message.get("content")) == TYPE_ARRAY:
 			message["content"] = _agent.text_of(message["content"]).replace("[image]", "[a screenshot that is no longer available]")
+		if title.is_empty() and message["role"] == "user":
+			var text: String = _agent.visible_text(message["content"]).strip_edges()
+			if not text.begins_with(_agent.SUMMARY_HEADER.strip_edges()):
+				title = text.get_slice("\n", 0).left(60)
 	file.store_string(JSON.stringify({
-		"version": 1,
+		"version": 2,
+		"title": title if not title.is_empty() else "Untitled chat",
+		"updated": int(Time.get_unix_time_from_system()),
 		"messages": messages,
 		"context_tokens": _agent.context_tokens(),
 	}))
 	file.close()
 
 
-## Loads the saved conversation and draws it again. Returns false if there
-## was nothing to restore.
-func _restore_chat() -> bool:
-	var path := _chat_path()
+## Every saved chat as {id, title, updated}, most recent first.
+static func _list_chats() -> Array:
+	var chats: Array = []
+	var dir := DirAccess.open(_chats_dir())
+	if dir == null:
+		return chats
+	for file_name in dir.get_files():
+		if file_name.get_extension() != "json":
+			continue
+		var path := _chats_dir().path_join(file_name)
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+		if typeof(parsed) != TYPE_DICTIONARY or typeof(parsed.get("messages")) != TYPE_ARRAY or parsed["messages"].is_empty():
+			continue
+		var updated := int(parsed.get("updated", 0))
+		if updated == 0:
+			updated = int(FileAccess.get_modified_time(path))
+		chats.append({"id": file_name.get_basename(), "title": str(parsed.get("title", "Chat")), "updated": updated})
+	chats.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a["updated"] > b["updated"])
+	return chats
+
+
+func _fill_history_menu() -> void:
+	var menu := _history_button.get_popup()
+	menu.clear()
+	var chats := _list_chats()
+	if chats.is_empty():
+		menu.add_item("No saved chats yet")
+		menu.set_item_disabled(0, true)
+		return
+	for i in mini(chats.size(), MAX_CHATS_LISTED):
+		var chat: Dictionary = chats[i]
+		menu.add_radio_check_item("%s   ·   %s" % [chat["title"], _when(chat["updated"])], i)
+		menu.set_item_metadata(i, chat["id"])
+		menu.set_item_checked(i, chat["id"] == _chat_id)
+	if _agent.has_history():
+		menu.add_separator()
+		menu.add_item("Delete the current chat", MENU_DELETE)
+
+
+func _on_history_item(id: int) -> void:
+	if _agent.is_busy():
+		return
+	var menu := _history_button.get_popup()
+	if id == MENU_DELETE:
+		var path := _chat_file(_chat_id)
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		_on_new_chat()
+		return
+	var chat_id := str(menu.get_item_metadata(menu.get_item_index(id)))
+	if chat_id == _chat_id:
+		return
+	if not _load_chat(chat_id):
+		_add_note("That chat could not be opened.", _error_color)
+
+
+static func _when(unix_time: int) -> String:
+	var bias := int(Time.get_time_zone_from_system().get("bias", 0)) * 60
+	var then := Time.get_datetime_dict_from_unix_time(unix_time + bias)
+	var now := Time.get_datetime_dict_from_unix_time(int(Time.get_unix_time_from_system()) + bias)
+	var clock := "%02d:%02d" % [then["hour"], then["minute"]]
+	if then["year"] == now["year"] and then["month"] == now["month"] and then["day"] == now["day"]:
+		return "today %s" % clock
+	return "%04d-%02d-%02d %s" % [then["year"], then["month"], then["day"], clock]
+
+
+## Opens a saved chat and draws it. Returns false if it could not be read,
+## leaving the chat on screen untouched.
+func _load_chat(chat_id: String) -> bool:
+	var path := _chat_file(chat_id)
 	if not FileAccess.file_exists(path):
 		return false
 	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
@@ -867,8 +1062,10 @@ func _restore_chat() -> bool:
 	for message in messages:
 		if typeof(message) != TYPE_DICTIONARY or not message.has("role"):
 			return false
-	_agent.set_history(messages, int(parsed.get("context_tokens", 0)))
 
+	_start_blank_chat()
+	_chat_id = chat_id
+	_agent.set_history(messages, int(parsed.get("context_tokens", 0)))
 	for message in _agent.get_history():
 		var content: String = _agent.visible_text(message.get("content")).strip_edges()
 		match message["role"]:
@@ -891,5 +1088,6 @@ func _restore_chat() -> bool:
 						_on_tool_started(str(call.get("id", "")), str(fn.get("name", "")), args if typeof(args) == TYPE_DICTIONARY else {})
 			"tool":
 				_on_tool_finished(str(message.get("tool_call_id", "")), "", content)
-	_add_note("Restored from your last session.", _dim)
+	_stick_to_bottom = true
+	_update_status()
 	return true

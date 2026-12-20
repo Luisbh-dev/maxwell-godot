@@ -100,6 +100,10 @@ func is_busy() -> bool:
 	return _busy
 
 
+func has_api_key() -> bool:
+	return not str(_config()["api_key"]).is_empty()
+
+
 func has_history() -> bool:
 	return not _messages.is_empty()
 

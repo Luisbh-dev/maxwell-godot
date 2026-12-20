@@ -36,8 +36,9 @@ dependencies and adds nothing to your exported game.
 - **Editor awareness**: it knows which scene and script you have open, which
   nodes are selected, where your cursor is and what code you have selected, so
   "fix this" works.
-- **Conversations that last**: the chat is saved per project and comes back
-  when you reopen the editor.
+- **Conversations that last**: chats are saved per project. The last one comes
+  back when you reopen the editor, and the history button lets you return to
+  any earlier one.
 
 ## Context and cost
 
@@ -86,8 +87,8 @@ Using the API costs money or plan quota. That is between you and MiniMax.
 
 1. Copy the `addons/maxwell` folder into your project's `addons` folder.
 2. Open **Project > Project Settings > Plugins** and enable **Maxwell**.
-3. The **Maxwell** dock appears next to the Inspector. Press the tools button
-   in the dock and paste your MiniMax API key.
+3. The **Maxwell** dock appears next to the Inspector. Paste your MiniMax API
+   key in the field it shows and press Save.
 
 The key is saved in your editor settings on your computer, not in the project,
 so it does not end up in version control. You can set the `MINIMAX_API_KEY`

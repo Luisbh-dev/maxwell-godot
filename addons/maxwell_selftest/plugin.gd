@@ -21,6 +21,9 @@ var _usage := {}
 
 
 func _enter_tree() -> void:
+	if not OS.get_environment("MAXWELL_DIALOG").is_empty():
+		_measure_dialog.call_deferred()
+		return
 	if not OS.get_environment("MAXWELL_LIVE").is_empty():
 		_live.call_deferred(OS.get_environment("MAXWELL_LIVE"))
 		return
@@ -31,6 +34,22 @@ func _enter_tree() -> void:
 		_shoot.call_deferred(base_url, OS.get_environment("MAXWELL_SHOT"))
 		return
 	_run.call_deferred(base_url)
+
+
+## Opens the settings dialog and reports its size next to the screen's.
+func _measure_dialog() -> void:
+	for i in 90:
+		await get_tree().process_frame
+	var dock := EditorInterface.get_base_control().find_child("Maxwell", true, false) as Control
+	dock.call("_open_settings")
+	for i in 30:
+		await get_tree().process_frame
+	var dialog: AcceptDialog = dock.get("_settings_dialog")
+	var screen := DisplayServer.screen_get_usable_rect(dialog.current_screen)
+	var fits := screen.encloses(Rect2i(dialog.position, dialog.size))
+	print("DIALOG size=%s position=%s screen=%s scale=%s fits=%s ok_visible=%s" % [dialog.size, dialog.position, screen, EditorInterface.get_editor_scale(), fits, dialog.get_ok_button().is_visible_in_tree()])
+	dialog.hide()
+	get_tree().quit(0 if fits and dialog.size.y < screen.size.y * 0.7 else 1)
 
 
 ## Runs one real task against the live MiniMax API with the given model. Needs
@@ -137,6 +156,15 @@ func _shoot(base_url: String, out_dir: String) -> void:
 		await get_tree().process_frame
 	dock.call("_on_new_chat")
 	var agent: Node = dock.get("_agent")
+	# Without a key, sending must ask for one in the chat and keep the text.
+	if not agent.has_api_key():
+		dock.get("_input").text = "Hello"
+		dock.call("_submit")
+		for i in 20:
+			await get_tree().process_frame
+		var prompt_shown: bool = dock.get("_key_prompt") != null and dock.get("_input").text == "Hello" and not agent.is_busy()
+		await _save_shot(dock, out_dir.path_join("keyprompt.png"))
+		print("SHOT key prompt shown=%s" % prompt_shown)
 	agent.config_override = {
 		"api_key": "test-key", "base_url": base_url, "model": "MiniMax-M4",
 		"reasoning_effort": "medium", "auto_approve": false, "max_output_tokens": 0,
@@ -160,17 +188,20 @@ func _shoot(base_url: String, out_dir: String) -> void:
 	await _save_shot(dock, out_dir.path_join("finished.png"))
 	# The chat must come back from disk the way it was.
 	var rows_before: int = dock.get("_log").get_child_count()
-	dock.call("_clear_log")
-	agent.reset()
+	var first_chat: String = dock.get("_chat_id")
+	dock.call("_on_new_chat")
+	var listed: Array = dock.call("_list_chats")
 	for i in 5:
 		await get_tree().process_frame
-	var restored: bool = dock.call("_restore_chat")
-	dock.call("_update_status")
+	var restored: bool = dock.get("_chat_id") != first_chat and listed.size() >= 1 and listed[0]["id"] == first_chat and dock.call("_load_chat", first_chat)
+	print("SHOT chats listed=%d title=%s" % [listed.size(), listed[0]["title"] if not listed.is_empty() else "-"])
 	for i in 20:
 		await get_tree().process_frame
 	await _save_shot(dock, out_dir.path_join("restored.png"))
 	print("SHOT restore=%s rows before=%d after=%d history=%d stats=%s" % [restored, rows_before, dock.get("_log").get_child_count(), agent.get_history().size(), await _mock_get(base_url, "/stats")])
-	dock.call("_on_new_chat")
+	# Leave no test chat behind in the history.
+	dock.call("_on_history_item", 100000)
+	print("SHOT chats after delete=%d" % (dock.call("_list_chats") as Array).size())
 	ProjectSettings.clear("input/selftest_jump")
 	var restore := FileAccess.open("res://project.godot", FileAccess.WRITE)
 	restore.store_string(project_file)
@@ -181,7 +212,9 @@ func _shoot(base_url: String, out_dir: String) -> void:
 
 
 func _save_shot(dock: Control, path: String) -> void:
-	await RenderingServer.frame_post_draw
+	# An idle editor does not repaint on its own, so ask for a frame.
+	await get_tree().process_frame
+	RenderingServer.force_draw(false)
 	var image := dock.get_viewport().get_texture().get_image()
 	var rect := Rect2i(dock.get_global_rect()).grow(6).intersection(Rect2i(Vector2i.ZERO, image.get_size()))
 	image.get_region(rect).save_png(path)
