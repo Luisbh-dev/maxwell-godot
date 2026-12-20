@@ -186,8 +186,14 @@ func _shoot(base_url: String, out_dir: String) -> void:
 		for i in 5:
 			await get_tree().process_frame
 		await _save_shot(dock, out_dir.path_join("approval.png"))
-		agent.config_override["auto_approve"] = true
-		agent.resolve_approval(true))
+		# Press "Allow all actions": nothing after this may ask again.
+		var pressed := false
+		for button in dock.find_children("*", "Button", true, false):
+			if button.text == "Allow all actions" and button.is_visible_in_tree():
+				button.pressed.emit()
+				pressed = true
+				break
+		print("SHOT allow-all pressed=%s" % pressed))
 	dock.get("_input").text = "Add a player sprite that moves to the right."
 	dock.call("_submit")
 	await agent.turn_finished
@@ -206,6 +212,7 @@ func _shoot(base_url: String, out_dir: String) -> void:
 	for i in 20:
 		await get_tree().process_frame
 	await _save_shot(dock, out_dir.path_join("restored.png"))
+	print("SHOT approvals asked=%d (expected 2)" % asked[0])
 	print("SHOT restore=%s rows before=%d after=%d history=%d stats=%s" % [restored, rows_before, dock.get("_log").get_child_count(), agent.get_history().size(), await _mock_get(base_url, "/stats")])
 	# Leave no test chat behind in the history.
 	dock.call("_on_history_item", 100000)

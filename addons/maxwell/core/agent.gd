@@ -48,8 +48,10 @@ const SUMMARY_HEADER := "[The earlier part of this conversation was compacted to
 
 ## When set, used instead of the editor settings (for tests).
 var config_override := {}
-## Tools the user chose to always allow during this session.
+## Tools the user chose to always allow during this chat. The ALLOW_ALL key
+## stands for every tool.
 var session_allowed := {}
+const ALLOW_ALL := "*"
 
 var _client: Node
 var _messages: Array = []
@@ -348,7 +350,7 @@ func _run_tool(call: Dictionary, run: int) -> void:
 
 
 func _is_pre_approved(tool_name: String) -> bool:
-	return bool(_config()["auto_approve"]) or session_allowed.has(tool_name)
+	return bool(_config()["auto_approve"]) or session_allowed.has(tool_name) or session_allowed.has(ALLOW_ALL)
 
 
 func _capture_view(args: Dictionary) -> String:

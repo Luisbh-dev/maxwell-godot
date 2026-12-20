@@ -696,7 +696,8 @@ func _on_approval_requested(call_id: String, tool_name: String, args: Dictionary
 			preview_label.add_theme_font_override("font", editor_theme.get_font("source", "EditorFonts"))
 		panel.add_child(preview_label)
 
-	var buttons := HBoxContainer.new()
+	# A flow container, so the buttons wrap onto a second line in a narrow dock.
+	var buttons := HFlowContainer.new()
 	panel.add_child(buttons)
 	var allow := Button.new()
 	allow.text = "Allow"
@@ -709,6 +710,13 @@ func _on_approval_requested(call_id: String, tool_name: String, args: Dictionary
 		_agent.session_allowed[tool_name] = true
 		_agent.resolve_approval(true))
 	buttons.add_child(always)
+	var allow_all := Button.new()
+	allow_all.text = "Allow all actions"
+	allow_all.tooltip_text = "Let Maxwell make any change without asking, until you start a new chat.\nTo make this permanent, turn approvals off in the settings."
+	allow_all.pressed.connect(func() -> void:
+		_agent.session_allowed[_agent.ALLOW_ALL] = true
+		_agent.resolve_approval(true))
+	buttons.add_child(allow_all)
 	var reject := Button.new()
 	reject.text = "Reject"
 	reject.pressed.connect(func() -> void: _agent.resolve_approval(false))
