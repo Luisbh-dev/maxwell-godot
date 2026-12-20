@@ -1,0 +1,105 @@
+# Maxwell
+
+An AI agent docked in the Godot editor. Ask for something in plain language and
+Maxwell does the work in your project: it reads and edits scripts, builds and
+changes scenes, checks the class reference of your exact engine version, and
+runs the game for you to try.
+
+It runs on **MiniMax M4** and **DeepSeek V4.1 Flash** through a single MiniMax
+API key. Both a pay-as-you-go key and an **M Plan** subscription key work, and
+with an M Plan key the dock shows how much of your allowance is left.
+
+Maxwell is an early release. It is written entirely in GDScript, has no
+dependencies and adds nothing to your exported game.
+
+## What it can do
+
+- **Scripts and files**: list, read, search, create and edit text files in the
+  project. Every script it writes is parsed straight away, so it finds out
+  about a syntax error and fixes it before moving on.
+- **Scenes**: create scenes, add and remove nodes, set properties, attach
+  scripts and save. Scene edits go through the editor's undo history, so
+  Ctrl+Z works on them.
+- **Class reference**: look up the properties, methods and signals of any
+  class in the engine you are running, instead of guessing from memory.
+- **Run the project**: start and stop the main scene or any other scene.
+- **Context**: it knows which scene and script you have open and which nodes
+  are selected.
+
+## You stay in control
+
+Anything that changes your project is shown to you first, with the file
+content or the diff, and waits for **Allow** or **Reject**. You can allow a
+tool for the rest of the chat, or turn approvals off in the settings.
+
+Maxwell only touches files inside `res://`, and cannot modify its own addon
+folder or `.godot/`.
+
+## Requirements
+
+- Godot 4.7 (developed and tested on 4.7.2).
+- A MiniMax API key from [platform.minimax.io](https://platform.minimax.io/),
+  either pay-as-you-go or an M Plan subscription key.
+- An internet connection. Requests go from your editor straight to the MiniMax
+  API; there is no server in between.
+
+Using the API costs money or plan quota. That is between you and MiniMax.
+
+## Installation
+
+1. Copy the `addons/maxwell` folder into your project's `addons` folder.
+2. Open **Project > Project Settings > Plugins** and enable **Maxwell**.
+3. The **Maxwell** dock appears next to the Inspector. Press the tools button
+   in the dock and paste your MiniMax API key.
+
+The key is saved in your editor settings on your computer, not in the project,
+so it does not end up in version control. You can set the `MINIMAX_API_KEY`
+environment variable instead.
+
+## Models
+
+| Model | ID sent to the API | M Plan | Pay-as-you-go |
+| --- | --- | --- | --- |
+| MiniMax M4 | `MiniMax-M4` | Yes | Yes |
+| DeepSeek V4.1 Flash | `DeepSeek-Flash` | Yes | Yes |
+| MiniMax M3.1 Flash | `MiniMax-M3.1-Flash` | Yes | Yes |
+| MiniMax M4 Highspeed | `MiniMax-M4-Highspeed` | No | Yes |
+
+Pick the model and the reasoning effort at the top of the dock. Higher effort
+thinks longer and uses more quota. `none` turns thinking off and only applies
+to DeepSeek; MiniMax models always think, so they use `low` instead.
+
+In the settings you can also add another model ID, switch to the US endpoint
+(pay-as-you-go keys only) or enter a custom base URL.
+
+## Privacy
+
+To do its job Maxwell sends the conversation, and the contents of the files
+and scenes it reads, to the MiniMax API endpoint you configured. Nothing is
+sent anywhere else, and nothing is sent until you send a message.
+
+## Development
+
+This repository is a Godot project used to develop the addon. Only
+`addons/maxwell` ships.
+
+`addons/maxwell_selftest` is a development plugin that does nothing unless one
+of these environment variables is set when the editor starts:
+
+```sh
+# End-to-end test against a scripted mock of the API (no key, no cost).
+node tests/mock_server.js 8765 &
+MAXWELL_SELFTEST=http://127.0.0.1:8765/v1 godot --headless --editor --path .
+
+# One real task against the live API. Uses a little quota.
+MINIMAX_API_KEY=... MAXWELL_LIVE=MiniMax-M4 godot --headless --editor --path .
+```
+
+Each prints a `PASS` or `FAIL` line and quits.
+
+## License
+
+MIT. See the LICENSE file.
+
+Maxwell is an independent project. It is not affiliated with or endorsed by
+MiniMax, DeepSeek or the Godot Foundation.

@@ -1,0 +1,664 @@
+@tool
+extends VBoxContainer
+## The Maxwell dock: conversation, model picker, approvals and settings.
+
+const Agent := preload("res://addons/maxwell/core/agent.gd")
+const Settings := preload("res://addons/maxwell/core/settings.gd")
+const Tools := preload("res://addons/maxwell/core/tools.gd")
+const Markdown := preload("res://addons/maxwell/ui/markdown.gd")
+
+const QUOTA_PATH := "/backend/account/token_plan/remains_percent"
+const KEY_URL := "https://platform.minimax.io/"
+
+var _agent: Node
+var _quota_request: HTTPRequest
+
+var _model_picker: OptionButton
+var _effort_picker: OptionButton
+var _scroll: ScrollContainer
+var _log: VBoxContainer
+var _status: Label
+var _input: TextEdit
+var _send: Button
+var _settings_dialog: AcceptDialog
+
+var _key_edit: LineEdit
+var _endpoint_picker: OptionButton
+var _custom_url_edit: LineEdit
+var _custom_model_edit: LineEdit
+var _auto_approve_check: CheckBox
+var _max_tokens_spin: SpinBox
+
+var _scale := 1.0
+var _accent := Color(0.4, 0.7, 1.0)
+var _dim := Color(1, 1, 1, 0.55)
+var _error_color := Color(1.0, 0.45, 0.4)
+var _success_color := Color(0.45, 0.9, 0.55)
+
+# Widgets of the response being streamed.
+var _answer_label: RichTextLabel
+var _answer_text := ""
+var _answer_dirty := false
+var _thinking_button: Button
+var _thinking_label: Label
+var _thinking_text := ""
+var _thinking_dirty := false
+
+# call_id -> {"button": Button, "result": Label, "approval": Control, "summary": String}
+var _tool_rows := {}
+var _stick_to_bottom := true
+var _tokens_text := ""
+var _quota_text := ""
+
+
+func _ready() -> void:
+	_scale = EditorInterface.get_editor_scale()
+	var editor_theme := EditorInterface.get_editor_theme()
+	if editor_theme:
+		if editor_theme.has_color("accent_color", "Editor"):
+			_accent = editor_theme.get_color("accent_color", "Editor")
+		if editor_theme.has_color("error_color", "Editor"):
+			_error_color = editor_theme.get_color("error_color", "Editor")
+		if editor_theme.has_color("success_color", "Editor"):
+			_success_color = editor_theme.get_color("success_color", "Editor")
+
+	_agent = Agent.new()
+	add_child(_agent)
+	_agent.reasoning_delta.connect(_on_reasoning_delta)
+	_agent.content_delta.connect(_on_content_delta)
+	_agent.message_finished.connect(_on_message_finished)
+	_agent.tool_started.connect(_on_tool_started)
+	_agent.tool_finished.connect(_on_tool_finished)
+	_agent.approval_requested.connect(_on_approval_requested)
+	_agent.usage_updated.connect(_on_usage_updated)
+	_agent.turn_finished.connect(_on_turn_finished)
+	_agent.failed.connect(_on_failed)
+
+	_quota_request = HTTPRequest.new()
+	_quota_request.timeout = 15.0
+	add_child(_quota_request)
+	_quota_request.request_completed.connect(_on_quota_completed)
+
+	_build_ui()
+	_build_settings_dialog()
+	_refresh_pickers()
+	_show_welcome()
+	_refresh_quota()
+
+
+func _process(_delta: float) -> void:
+	if _answer_dirty and _answer_label:
+		_answer_label.text = Markdown.to_bbcode(_answer_text, _accent)
+		_answer_dirty = false
+	if _thinking_dirty and _thinking_label:
+		_thinking_label.text = _thinking_text
+		_thinking_dirty = false
+
+
+# --- Layout -----------------------------------------------------------------
+
+func _build_ui() -> void:
+	custom_minimum_size = Vector2(260, 300) * _scale
+
+	var header := HBoxContainer.new()
+	add_child(header)
+
+	_model_picker = OptionButton.new()
+	_model_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_model_picker.clip_text = true
+	_model_picker.tooltip_text = "Model"
+	_model_picker.item_selected.connect(_on_model_selected)
+	header.add_child(_model_picker)
+
+	_effort_picker = OptionButton.new()
+	_effort_picker.tooltip_text = "Reasoning effort. Higher is smarter but slower and uses more of your quota.\n\"none\" turns thinking off and only applies to DeepSeek; MiniMax models use \"low\" instead."
+	for effort in Settings.EFFORTS:
+		_effort_picker.add_item(effort)
+	_effort_picker.item_selected.connect(_on_effort_selected)
+	header.add_child(_effort_picker)
+
+	var new_chat := Button.new()
+	new_chat.tooltip_text = "New chat"
+	_set_icon(new_chat, "New", "New")
+	new_chat.pressed.connect(_on_new_chat)
+	header.add_child(new_chat)
+
+	var settings := Button.new()
+	settings.tooltip_text = "Maxwell settings"
+	_set_icon(settings, "Tools", "Settings")
+	settings.pressed.connect(_open_settings)
+	header.add_child(settings)
+
+	_scroll = ScrollContainer.new()
+	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	add_child(_scroll)
+	var bar := _scroll.get_v_scroll_bar()
+	bar.changed.connect(_on_scroll_range_changed)
+	bar.value_changed.connect(_on_scroll_value_changed)
+
+	_log = VBoxContainer.new()
+	_log.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_log.add_theme_constant_override("separation", int(8 * _scale))
+	_scroll.add_child(_log)
+
+	_status = Label.new()
+	_status.add_theme_color_override("font_color", _dim)
+	_status.add_theme_font_size_override("font_size", int(11 * _scale))
+	_status.clip_text = true
+	_status.visible = false
+	add_child(_status)
+
+	var input_row := HBoxContainer.new()
+	add_child(input_row)
+
+	_input = TextEdit.new()
+	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_input.custom_minimum_size.y = 72 * _scale
+	_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	_input.placeholder_text = "Ask Maxwell to build, fix or explain something…\nEnter to send, Shift+Enter for a new line."
+	_input.gui_input.connect(_on_input_gui_input)
+	input_row.add_child(_input)
+
+	_send = Button.new()
+	_send.text = "Send"
+	_send.pressed.connect(_on_send_pressed)
+	input_row.add_child(_send)
+
+
+func _set_icon(button: Button, icon_name: String, fallback_text: String) -> void:
+	var editor_theme := EditorInterface.get_editor_theme()
+	if editor_theme and editor_theme.has_icon(icon_name, "EditorIcons"):
+		button.icon = editor_theme.get_icon(icon_name, "EditorIcons")
+	else:
+		button.text = fallback_text
+
+
+func _build_settings_dialog() -> void:
+	_settings_dialog = AcceptDialog.new()
+	_settings_dialog.title = "Maxwell Settings"
+	_settings_dialog.ok_button_text = "Save"
+	_settings_dialog.add_cancel_button("Cancel")
+	_settings_dialog.confirmed.connect(_save_settings)
+	add_child(_settings_dialog)
+
+	var box := VBoxContainer.new()
+	box.custom_minimum_size.x = 460 * _scale
+	_settings_dialog.add_child(box)
+
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", int(12 * _scale))
+	grid.add_theme_constant_override("v_separation", int(8 * _scale))
+	box.add_child(grid)
+
+	grid.add_child(_caption("MiniMax API key"))
+	_key_edit = LineEdit.new()
+	_key_edit.secret = true
+	_key_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_key_edit.placeholder_text = "Pay-as-you-go or M Plan key"
+	grid.add_child(_key_edit)
+
+	grid.add_child(_caption("Endpoint"))
+	_endpoint_picker = OptionButton.new()
+	_endpoint_picker.add_item("Global (api.minimax.io)")
+	_endpoint_picker.add_item("US (api-us.minimax.io) — pay-as-you-go keys only")
+	_endpoint_picker.add_item("Custom")
+	_endpoint_picker.item_selected.connect(func(_index: int) -> void: _update_custom_url_state())
+	grid.add_child(_endpoint_picker)
+
+	grid.add_child(_caption("Custom base URL"))
+	_custom_url_edit = LineEdit.new()
+	_custom_url_edit.placeholder_text = "https://…/v1"
+	grid.add_child(_custom_url_edit)
+
+	grid.add_child(_caption("Extra model ID"))
+	_custom_model_edit = LineEdit.new()
+	_custom_model_edit.placeholder_text = "Optional. Adds a model to the picker."
+	grid.add_child(_custom_model_edit)
+
+	grid.add_child(_caption("Max output tokens"))
+	_max_tokens_spin = SpinBox.new()
+	_max_tokens_spin.min_value = 0
+	_max_tokens_spin.max_value = 512000
+	_max_tokens_spin.step = 1024
+	_max_tokens_spin.tooltip_text = "0 uses the model's default. Thinking tokens count toward this limit."
+	grid.add_child(_max_tokens_spin)
+
+	grid.add_child(_caption("Approvals"))
+	_auto_approve_check = CheckBox.new()
+	_auto_approve_check.text = "Let Maxwell change files and scenes without asking"
+	grid.add_child(_auto_approve_check)
+
+	var note := Label.new()
+	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	note.add_theme_color_override("font_color", _dim)
+	note.text = "The key is saved in your editor settings on this computer, never inside the project. It is only sent to the endpoint above. You can also set the MINIMAX_API_KEY environment variable instead."
+	box.add_child(note)
+
+	var link := LinkButton.new()
+	link.text = "Get an API key or an M Plan subscription at platform.minimax.io"
+	link.uri = KEY_URL
+	box.add_child(link)
+
+
+func _caption(text: String) -> Label:
+	var label := Label.new()
+	label.text = text
+	return label
+
+
+func _update_custom_url_state() -> void:
+	_custom_url_edit.editable = _endpoint_picker.selected == 2
+
+
+func _open_settings() -> void:
+	_key_edit.text = str(Settings.get_value("api_key"))
+	var base_url := str(Settings.get_value("base_url"))
+	if base_url == Settings.BASE_URL_GLOBAL:
+		_endpoint_picker.select(0)
+		_custom_url_edit.text = ""
+	elif base_url == Settings.BASE_URL_US:
+		_endpoint_picker.select(1)
+		_custom_url_edit.text = ""
+	else:
+		_endpoint_picker.select(2)
+		_custom_url_edit.text = base_url
+	_update_custom_url_state()
+	_custom_model_edit.text = str(Settings.get_value("custom_model"))
+	_max_tokens_spin.value = int(Settings.get_value("max_output_tokens"))
+	_auto_approve_check.button_pressed = bool(Settings.get_value("auto_approve"))
+	_settings_dialog.popup_centered()
+
+
+func _save_settings() -> void:
+	Settings.set_value("api_key", _key_edit.text.strip_edges())
+	var base_url := Settings.BASE_URL_GLOBAL
+	if _endpoint_picker.selected == 1:
+		base_url = Settings.BASE_URL_US
+	elif _endpoint_picker.selected == 2 and not _custom_url_edit.text.strip_edges().is_empty():
+		base_url = _custom_url_edit.text.strip_edges().trim_suffix("/")
+	Settings.set_value("base_url", base_url)
+	Settings.set_value("custom_model", _custom_model_edit.text.strip_edges())
+	Settings.set_value("max_output_tokens", int(_max_tokens_spin.value))
+	Settings.set_value("auto_approve", _auto_approve_check.button_pressed)
+	_refresh_pickers()
+	_refresh_quota()
+	if not _agent.has_history():
+		_clear_log()
+		_show_welcome()
+
+
+# --- Pickers ----------------------------------------------------------------
+
+func _refresh_pickers() -> void:
+	_model_picker.clear()
+	var current := str(Settings.get_value("model"))
+	var custom := str(Settings.get_value("custom_model"))
+	var ids: Array[String] = []
+	for model in Settings.MODELS:
+		_model_picker.add_item(model["label"])
+		_model_picker.set_item_metadata(_model_picker.item_count - 1, model["id"])
+		ids.append(model["id"])
+	for extra in [custom, current]:
+		if not extra.is_empty() and not extra in ids:
+			_model_picker.add_item(extra)
+			_model_picker.set_item_metadata(_model_picker.item_count - 1, extra)
+			ids.append(extra)
+	_model_picker.select(maxi(ids.find(current), 0))
+	_effort_picker.select(maxi(Settings.EFFORTS.find(str(Settings.get_value("reasoning_effort"))), 0))
+
+
+func _on_model_selected(index: int) -> void:
+	Settings.set_value("model", str(_model_picker.get_item_metadata(index)))
+
+
+func _on_effort_selected(index: int) -> void:
+	Settings.set_value("reasoning_effort", Settings.EFFORTS[index])
+
+
+# --- Conversation -----------------------------------------------------------
+
+func _show_welcome() -> void:
+	if Settings.get_api_key().is_empty():
+		_add_note("Welcome to Maxwell. To get started, open the settings (the tools button above) and paste your MiniMax API key. A pay-as-you-go key or an M Plan key both work.", _accent)
+	else:
+		_add_note("Maxwell is ready. It can read and edit your scripts and scenes, look up the class reference and run the project. Changes are shown to you for approval first.", _dim)
+
+
+func _on_new_chat() -> void:
+	_agent.reset()
+	_agent.session_allowed.clear()
+	_clear_log()
+	_tokens_text = ""
+	_update_status()
+	_show_welcome()
+	_set_busy(false)
+
+
+func _clear_log() -> void:
+	for child in _log.get_children():
+		child.queue_free()
+	_tool_rows.clear()
+	_end_stream_widgets()
+
+
+func _on_input_gui_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode in [KEY_ENTER, KEY_KP_ENTER] and not event.shift_pressed:
+			_input.accept_event()
+			if not _agent.is_busy():
+				_submit()
+
+
+func _on_send_pressed() -> void:
+	if _agent.is_busy():
+		_agent.stop()
+	else:
+		_submit()
+
+
+func _submit() -> void:
+	var text := _input.text.strip_edges()
+	if text.is_empty():
+		return
+	_input.text = ""
+	_add_user_message(text)
+	_stick_to_bottom = true
+	_set_busy(true)
+	_agent.send(text)
+
+
+func _set_busy(busy: bool) -> void:
+	_send.text = "Stop" if busy else "Send"
+	_model_picker.disabled = busy
+	_effort_picker.disabled = busy
+
+
+func _on_reasoning_delta(text: String) -> void:
+	if _thinking_button == null:
+		_thinking_button = Button.new()
+		_thinking_button.flat = true
+		_thinking_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		_thinking_button.text = "Thinking…"
+		_thinking_button.tooltip_text = "Show or hide the model's reasoning"
+		_thinking_button.add_theme_color_override("font_color", _dim)
+		_log.add_child(_thinking_button)
+		_thinking_label = Label.new()
+		_thinking_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_thinking_label.add_theme_color_override("font_color", _dim)
+		_thinking_label.add_theme_font_size_override("font_size", int(12 * _scale))
+		_thinking_label.visible = false
+		_log.add_child(_thinking_label)
+		var label := _thinking_label
+		_thinking_button.pressed.connect(func() -> void: label.visible = not label.visible)
+		_thinking_text = ""
+	_thinking_text += text
+	_thinking_dirty = true
+
+
+func _on_content_delta(text: String) -> void:
+	if _answer_label == null:
+		_answer_label = _make_rich_label()
+		_log.add_child(_answer_label)
+		_answer_text = ""
+	_answer_text += text
+	_answer_dirty = true
+
+
+func _on_message_finished(_message: Dictionary) -> void:
+	if _answer_label:
+		_answer_label.text = Markdown.to_bbcode(_answer_text.strip_edges(), _accent)
+	if _thinking_button:
+		_thinking_button.text = "Thought for a moment  ▸"
+		_thinking_label.text = _thinking_text.strip_edges()
+	_end_stream_widgets()
+
+
+func _end_stream_widgets() -> void:
+	_answer_label = null
+	_answer_text = ""
+	_answer_dirty = false
+	_thinking_button = null
+	_thinking_label = null
+	_thinking_text = ""
+	_thinking_dirty = false
+
+
+func _on_tool_started(call_id: String, tool_name: String, args: Dictionary) -> void:
+	var summary := Tools.summarize(tool_name, args)
+	var box := VBoxContainer.new()
+	_log.add_child(box)
+
+	var button := Button.new()
+	button.flat = true
+	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	button.clip_text = true
+	button.text = "…  " + summary
+	button.tooltip_text = summary
+	button.add_theme_color_override("font_color", _dim)
+	box.add_child(button)
+
+	var result := Label.new()
+	result.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	result.add_theme_color_override("font_color", _dim)
+	result.add_theme_font_size_override("font_size", int(12 * _scale))
+	result.visible = false
+	box.add_child(result)
+	button.pressed.connect(func() -> void: result.visible = not result.visible and not result.text.is_empty())
+
+	_tool_rows[call_id] = {"box": box, "button": button, "result": result, "approval": null, "summary": summary}
+
+
+func _on_approval_requested(call_id: String, tool_name: String, args: Dictionary) -> void:
+	if not _tool_rows.has(call_id):
+		_agent.resolve_approval(false)
+		return
+	var row: Dictionary = _tool_rows[call_id]
+	row["button"].text = "?  " + row["summary"]
+	row["button"].add_theme_color_override("font_color", _accent)
+
+	var panel := VBoxContainer.new()
+	row["box"].add_child(panel)
+	row["approval"] = panel
+
+	var preview := _approval_preview(tool_name, args)
+	if not preview.is_empty():
+		var preview_label := Label.new()
+		preview_label.text = preview
+		preview_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		preview_label.max_lines_visible = 14
+		preview_label.add_theme_font_size_override("font_size", int(12 * _scale))
+		var editor_theme := EditorInterface.get_editor_theme()
+		if editor_theme and editor_theme.has_font("source", "EditorFonts"):
+			preview_label.add_theme_font_override("font", editor_theme.get_font("source", "EditorFonts"))
+		panel.add_child(preview_label)
+
+	var buttons := HBoxContainer.new()
+	panel.add_child(buttons)
+	var allow := Button.new()
+	allow.text = "Allow"
+	allow.pressed.connect(func() -> void: _agent.resolve_approval(true))
+	buttons.add_child(allow)
+	var always := Button.new()
+	always.text = "Always allow %s" % tool_name
+	always.tooltip_text = "Stop asking for this tool until you start a new chat."
+	always.pressed.connect(func() -> void:
+		_agent.session_allowed[tool_name] = true
+		_agent.resolve_approval(true))
+	buttons.add_child(always)
+	var reject := Button.new()
+	reject.text = "Reject"
+	reject.pressed.connect(func() -> void: _agent.resolve_approval(false))
+	buttons.add_child(reject)
+
+
+## What the user is being asked to approve, in enough detail to decide.
+func _approval_preview(tool_name: String, args: Dictionary) -> String:
+	match tool_name:
+		"write_file":
+			return str(args.get("content", "")).replace("\t", "    ")
+		"edit_file":
+			var lines: Array[String] = []
+			for line in str(args.get("old_text", "")).split("\n"):
+				lines.append("- " + line)
+			for line in str(args.get("new_text", "")).split("\n"):
+				lines.append("+ " + line)
+			return "\n".join(lines).replace("\t", "    ")
+	return ""
+
+
+func _on_tool_finished(call_id: String, _tool_name: String, result: String) -> void:
+	if not _tool_rows.has(call_id):
+		return
+	var row: Dictionary = _tool_rows[call_id]
+	if row["approval"]:
+		row["approval"].queue_free()
+		row["approval"] = null
+	var failed := result.begins_with("Error") or result.begins_with("The user rejected") or " WARNING:" in result
+	row["button"].text = ("✗  " if failed else "✓  ") + row["summary"]
+	row["button"].add_theme_color_override("font_color", _error_color if failed else _dim)
+	row["result"].text = result if result.length() <= 1500 else result.left(1500) + "…"
+	row["result"].visible = failed
+
+
+func _on_usage_updated(usage: Dictionary) -> void:
+	var prompt := int(usage.get("prompt_tokens", 0))
+	var completion := int(usage.get("completion_tokens", 0))
+	_tokens_text = "Context %s · last reply %s tokens" % [_compact(prompt), _compact(completion)]
+	_update_status()
+
+
+func _on_failed(error: String) -> void:
+	_end_stream_widgets()
+	_add_note(error, _error_color)
+
+
+func _on_turn_finished() -> void:
+	for call_id in _tool_rows:
+		var row: Dictionary = _tool_rows[call_id]
+		if row["approval"]:
+			row["approval"].queue_free()
+			row["approval"] = null
+		if row["button"].text.begins_with("?") or row["button"].text.begins_with("…"):
+			row["button"].text = "–  " + row["summary"]
+			row["button"].add_theme_color_override("font_color", _dim)
+	_end_stream_widgets()
+	_set_busy(false)
+	_refresh_quota()
+
+
+# --- Message widgets --------------------------------------------------------
+
+func _make_rich_label() -> RichTextLabel:
+	var label := RichTextLabel.new()
+	label.bbcode_enabled = true
+	label.fit_content = true
+	label.selection_enabled = true
+	label.context_menu_enabled = true
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	var editor_theme := EditorInterface.get_editor_theme()
+	if editor_theme and editor_theme.has_font("source", "EditorFonts"):
+		label.add_theme_font_override("mono_font", editor_theme.get_font("source", "EditorFonts"))
+	label.meta_clicked.connect(func(meta: Variant) -> void: OS.shell_open(str(meta)))
+	return label
+
+
+func _add_user_message(text: String) -> void:
+	var panel := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(_accent, 0.16)
+	style.set_corner_radius_all(int(6 * _scale))
+	style.set_content_margin_all(8 * _scale)
+	panel.add_theme_stylebox_override("panel", style)
+	var label := Label.new()
+	label.text = text
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	panel.add_child(label)
+	_log.add_child(panel)
+
+
+func _add_note(text: String, color: Color) -> void:
+	var label := Label.new()
+	label.text = text
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_color_override("font_color", color)
+	_log.add_child(label)
+
+
+func _on_scroll_range_changed() -> void:
+	if _stick_to_bottom:
+		var bar := _scroll.get_v_scroll_bar()
+		_scroll.scroll_vertical = int(bar.max_value)
+
+
+func _on_scroll_value_changed(value: float) -> void:
+	var bar := _scroll.get_v_scroll_bar()
+	_stick_to_bottom = value >= bar.max_value - bar.page - 24.0 * _scale
+
+
+# --- Status line and M Plan quota -------------------------------------------
+
+func _update_status() -> void:
+	var parts: Array[String] = []
+	if not _tokens_text.is_empty():
+		parts.append(_tokens_text)
+	if not _quota_text.is_empty():
+		parts.append(_quota_text)
+	_status.text = "  ·  ".join(parts)
+	_status.tooltip_text = _status.text
+	_status.visible = not parts.is_empty()
+
+
+static func _compact(value: int) -> String:
+	if value >= 1000000:
+		return "%.1fM" % (value / 1000000.0)
+	if value >= 1000:
+		return "%.1fk" % (value / 1000.0)
+	return str(value)
+
+
+## Asks MiniMax how much of the M Plan allowance is used. Pay-as-you-go keys
+## get an error back, in which case the quota is simply not shown.
+func _refresh_quota() -> void:
+	var key := Settings.get_api_key()
+	var base_url := str(Settings.get_value("base_url"))
+	var scheme_end := base_url.find("://")
+	if key.is_empty() or scheme_end == -1:
+		_quota_text = ""
+		_update_status()
+		return
+	if _quota_request.get_http_client_status() != HTTPClient.STATUS_DISCONNECTED:
+		return
+	var path_start := base_url.find("/", scheme_end + 3)
+	var origin := base_url if path_start == -1 else base_url.substr(0, path_start)
+	_quota_request.request(origin + QUOTA_PATH, PackedStringArray(["Authorization: Bearer " + key]))
+
+
+func _on_quota_completed(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+	_quota_text = ""
+	if result == HTTPRequest.RESULT_SUCCESS and code == 200:
+		var parsed: Variant = JSON.parse_string(body.get_string_from_utf8())
+		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("model_remains")) == TYPE_ARRAY:
+			var base: Variant = parsed.get("base_resp")
+			var ok := typeof(base) != TYPE_DICTIONARY or int(base.get("status_code", 0)) == 0
+			if ok and not parsed["model_remains"].is_empty():
+				_quota_text = _format_quota(parsed["model_remains"][0])
+	_update_status()
+
+
+static func _format_quota(entry: Dictionary) -> String:
+	if int(entry.get("current_interval_status", 1)) == 3:
+		return "M Plan: no limit"
+	var text := "M Plan: %s used" % str(entry.get("current_interval_used_percent", "?"))
+	var remains_ms := int(entry.get("remains_time", 0))
+	if remains_ms > 0:
+		var minutes := remains_ms / 60000
+		text += " (resets in %s)" % ("%dh %dm" % [minutes / 60, minutes % 60] if minutes >= 60 else "%dm" % maxi(minutes, 1))
+	if entry.has("current_weekly_used_percent"):
+		text += ", week %s" % str(entry["current_weekly_used_percent"])
+	if int(entry.get("current_interval_status", 1)) == 2 or int(entry.get("current_weekly_status", 1)) == 2:
+		text += " — quota exhausted"
+	return text

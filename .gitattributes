@@ -1,0 +1,7 @@
+* text=auto eol=lf
+
+# Only the addon itself goes into release archives (git archive / GitHub ZIP).
+/** export-ignore
+/addons !export-ignore
+/addons/maxwell !export-ignore
+/addons/maxwell/** !export-ignore
