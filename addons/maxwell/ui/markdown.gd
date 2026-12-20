@@ -15,8 +15,17 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 	var color := code_color.to_html(false)
 	var out: Array[String] = []
 	var in_code := false
+	var table: Array = []
 	for raw_line in markdown.replace("\r\n", "\n").split("\n"):
 		var line := raw_line.replace("[", "[lb]")
+		# Rows of a table are collected and written out when the table ends.
+		var is_row := not in_code and raw_line.strip_edges().begins_with("|") and raw_line.strip_edges().length() > 1
+		if is_row:
+			table.append(line.strip_edges())
+			continue
+		if not table.is_empty():
+			out.append(_table(table, color))
+			table = []
 		if raw_line.strip_edges().begins_with("```"):
 			in_code = not in_code
 			out.append("[bgcolor=#00000050][code]" if in_code else "[/code][/bgcolor]")
@@ -36,6 +45,8 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 			continue
 		out.append(_inline(line, color))
 
+	if not table.is_empty():
+		out.append(_table(table, color))
 	if in_code:
 		out.append("[/code][/bgcolor]")
 	# The fence markers took a line each; glue them to the code they wrap.
@@ -60,3 +71,32 @@ static func _inline(line: String, color: String) -> String:
 	for i in spans.size():
 		result = result.replace("\u0001%d\u0001" % i, spans[i])
 	return result
+
+
+## Turns Markdown table rows ("| a | b |") into a BBCode table. The
+## "|---|---|" line under the header is dropped and the header made bold.
+static func _table(rows: Array, color: String) -> String:
+	var parsed: Array = []
+	var columns := 0
+	var has_header := false
+	for row: String in rows:
+		var cells: Array = Array(row.trim_prefix("|").trim_suffix("|").split("|"))
+		var is_separator := true
+		for cell: String in cells:
+			if cell.strip_edges().lstrip(":-").length() > 0 or cell.strip_edges().is_empty():
+				is_separator = false
+		if is_separator:
+			has_header = parsed.size() == 1
+			continue
+		parsed.append(cells)
+		columns = maxi(columns, cells.size())
+	if parsed.is_empty() or columns == 0:
+		return ""
+	var out := "[table=%d]" % columns
+	for r in parsed.size():
+		for c in columns:
+			var text := _inline(str(parsed[r][c]).strip_edges(), color) if c < parsed[r].size() else ""
+			if r == 0 and has_header:
+				text = "[b]%s[/b]" % text
+			out += "[cell padding=0,2,16,2]%s[/cell]" % text
+	return out + "[/table]"

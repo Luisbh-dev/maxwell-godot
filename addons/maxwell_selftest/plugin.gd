@@ -21,6 +21,12 @@ var _usage := {}
 
 
 func _enter_tree() -> void:
+	if not OS.get_environment("MAXWELL_RESHOT").is_empty():
+		_reshot.call_deferred(OS.get_environment("MAXWELL_RESHOT"))
+		return
+	if not OS.get_environment("MAXWELL_STORE").is_empty():
+		_store_shots.call_deferred(OS.get_environment("MAXWELL_STORE"))
+		return
 	if not OS.get_environment("MAXWELL_DIALOG").is_empty():
 		_measure_dialog.call_deferred()
 		return
@@ -34,6 +40,89 @@ func _enter_tree() -> void:
 		_shoot.call_deferred(base_url, OS.get_environment("MAXWELL_SHOT"))
 		return
 	_run.call_deferred(base_url)
+
+
+## Takes the store screenshots from a real session against the live API:
+## the whole editor window while an approval is pending, after the task, and
+## after the agent has looked at the scene. Needs MINIMAX_API_KEY.
+func _store_shots(out_dir: String) -> void:
+	# A 16:9 window, whatever size the editor remembers from last time.
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	DisplayServer.window_set_size(Vector2i(1760, 990))
+	DisplayServer.window_set_position(DisplayServer.screen_get_usable_rect().position + Vector2i(40, 20))
+	for i in 150:
+		await get_tree().process_frame
+	var dock := EditorInterface.get_base_control().find_child("Maxwell", true, false) as Control
+	var holder := dock.get_parent()
+	if holder.has_method("make_visible"):
+		holder.call("make_visible")
+	dock.call("_on_new_chat")
+	var agent: Node = dock.get("_agent")
+	var asked := [0]
+	agent.approval_requested.connect(func(_id: String, _tool: String, _args: Dictionary) -> void:
+		asked[0] += 1
+		if asked[0] > 1:
+			return
+		for i in 20:
+			await get_tree().process_frame
+		await _save_window(out_dir.path_join("01_approval.png"))
+		for button in dock.find_children("*", "Button", true, false):
+			if button.text == "Allow all actions" and button.is_visible_in_tree():
+				button.pressed.emit()
+				break)
+	# Nothing is printed while it runs: the Output panel is in the pictures.
+	var problems: Array[String] = []
+	var tools_used := [0]
+	agent.failed.connect(func(error: String) -> void: problems.append(error))
+	agent.tool_finished.connect(func(_id: String, _tool: String, _result: String) -> void: tools_used[0] += 1)
+
+	dock.get("_input").text = "Make a small 2D platformer level: a player I can move with A/D and jump with Space, a floor and three platforms at different heights. Use simple colored rectangles for now. Then run it and check that it starts without errors."
+	dock.call("_submit")
+	await agent.turn_finished
+	EditorInterface.stop_playing_scene()
+	EditorInterface.set_main_screen_editor("2D")
+	for i in 40:
+		await get_tree().process_frame
+	await _save_window(out_dir.path_join("02_built.png"))
+
+	dock.get("_input").text = "Look at the scene and tell me if anything overlaps or looks off."
+	dock.call("_submit")
+	await agent.turn_finished
+	for i in 40:
+		await get_tree().process_frame
+	await _save_window(out_dir.path_join("03_looked.png"))
+	print("STORE DONE approvals=%d tools=%d problems=%s window=%s" % [asked[0], tools_used[0], str(problems), DisplayServer.window_get_size()])
+	get_tree().quit(0)
+
+
+## Retakes the picture of a finished session without running it again: the
+## chat comes back from the history and the scene from the editor's layout.
+func _reshot(out_dir: String) -> void:
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	DisplayServer.window_set_size(Vector2i(1760, 990))
+	DisplayServer.window_set_position(DisplayServer.screen_get_usable_rect().position + Vector2i(40, 20))
+	for i in 150:
+		await get_tree().process_frame
+	var dock := EditorInterface.get_base_control().find_child("Maxwell", true, false) as Control
+	var holder := dock.get_parent()
+	if holder.has_method("make_visible"):
+		holder.call("make_visible")
+	EditorInterface.open_scene_from_path("res://scenes/main.tscn")
+	EditorInterface.set_main_screen_editor("2D")
+	for i in 60:
+		await get_tree().process_frame
+	await _save_window(out_dir.path_join("02_result.png"))
+	var rendered: Dictionary = await dock.get("_agent").call("_render_scene", EditorInterface.get_edited_scene_root())
+	if rendered.has("image"):
+		rendered["image"].save_png(out_dir.path_join("scene_render.png"))
+	print("RESHOT DONE history=%d" % dock.get("_agent").get_history().size())
+	get_tree().quit(0)
+
+
+func _save_window(path: String) -> void:
+	await get_tree().process_frame
+	RenderingServer.force_draw(false)
+	EditorInterface.get_base_control().get_viewport().get_texture().get_image().save_png(path)
 
 
 ## Opens the settings dialog and reports its size next to the screen's.
@@ -323,6 +412,8 @@ func _run(base_url: String) -> void:
 	_check(Tools.checkpoint_files().is_empty(), "a new turn did not start a new checkpoint")
 	_agent.stop()
 
+	var table := Markdown.to_bbcode("Sizes:\n| Name | Size |\n|---|:--:|\n| `Floor` | 10 |\n| Wall |\nDone")
+	_check(table == "Sizes:\n[table=2][cell padding=0,2,16,2][b]Name[/b][/cell][cell padding=0,2,16,2][b]Size[/b][/cell][cell padding=0,2,16,2][color=#99ccff][code]Floor[/code][/color][/cell][cell padding=0,2,16,2]10[/cell][cell padding=0,2,16,2]Wall[/cell][cell padding=0,2,16,2][/cell][/table]\nDone", "markdown table: %s" % table)
 	var bbcode := Markdown.to_bbcode(_content)
 	_check("[b]Player[/b]" in bbcode and "[code]speed[/code]" in bbcode and "var a := [lb]1, 2]" in bbcode, "markdown: %s" % bbcode)
 

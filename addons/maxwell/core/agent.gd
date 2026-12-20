@@ -28,7 +28,9 @@ const ApiClient := preload("res://addons/maxwell/core/api_client.gd")
 const Tools := preload("res://addons/maxwell/core/tools.gd")
 const Settings := preload("res://addons/maxwell/core/settings.gd")
 
-const MAX_STEPS_PER_TURN := 40
+## A safety net against a model stuck in a loop, not a budget: a real task
+## (build a level, test it, fix it) easily takes a hundred steps.
+const MAX_STEPS_PER_TURN := 200
 const MAX_RETRIES := 2
 ## HTTP codes worth trying again: rate limits and server-side trouble.
 const RETRYABLE_CODES := [0, 408, 429, 500, 502, 503, 504, 529]
@@ -401,6 +403,7 @@ func _render_scene(root: Node) -> Dictionary:
 	viewport.own_world_3d = true
 	viewport.transparent_bg = false
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_hide_editor_drawings(copy)
 	viewport.add_child(copy)
 	add_child(viewport)
 
@@ -426,6 +429,27 @@ func _render_scene(root: Node) -> Dictionary:
 	var image := viewport.get_texture().get_image()
 	viewport.queue_free()
 	return {"image": image, "note": note}
+
+
+## Inside the editor, helper nodes draw themselves so they can be seen and
+## edited: collision shapes as tinted overlays, cameras as a frame, paths as
+## lines. The game shows none of that, so the render must not either. Making
+## only the node's own drawing transparent leaves its children untouched.
+const EDITOR_ONLY_DRAWINGS := [
+	"CollisionShape2D", "CollisionPolygon2D", "Camera2D", "Path2D", "Marker2D",
+	"RayCast2D", "ShapeCast2D", "NavigationRegion2D", "NavigationLink2D",
+	"NavigationObstacle2D", "LightOccluder2D", "VisibleOnScreenNotifier2D", "Joint2D",
+]
+
+
+static func _hide_editor_drawings(node: Node) -> void:
+	if node is CanvasItem:
+		for type in EDITOR_ONLY_DRAWINGS:
+			if node.is_class(type):
+				node.self_modulate = Color(1, 1, 1, 0)
+				break
+	for child in node.get_children():
+		_hide_editor_drawings(child)
 
 
 static func _first_of(node: Node, type: String) -> Node:

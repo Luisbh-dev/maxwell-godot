@@ -56,8 +56,9 @@ much of your allowance is used.
 ## You stay in control
 
 Anything that changes your project is shown to you first, with the file
-content or the diff, and waits for **Allow** or **Reject**. You can allow a
-tool for the rest of the chat, or turn approvals off in the settings.
+content or the diff, and waits for **Allow** or **Reject**. You can allow one
+tool, or every action, for the rest of the chat, or turn approvals off in the
+settings.
 
 After a turn that changed files, a **Revert file changes** button puts them
 back exactly as they were. Scene edits are undone with Ctrl+Z.
