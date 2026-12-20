@@ -38,38 +38,48 @@ func _live(model: String) -> void:
 	for i in 30:
 		await get_tree().process_frame
 	_wipe()
+	var project_file := FileAccess.get_file_as_string("res://project.godot")
 	_agent = Agent.new()
 	add_child(_agent)
 	_agent.config_override = {
 		"api_key": OS.get_environment("MINIMAX_API_KEY"), "base_url": "https://api.minimax.io/v1",
 		"model": model, "reasoning_effort": "low", "auto_approve": true, "max_output_tokens": 0,
+		"context_window": OS.get_environment("MAXWELL_LIVE_CONTEXT").to_int(),
 	}
+	var compactions := [0]
+	_agent.compaction_finished.connect(func(ok: bool) -> void:
+		compactions[0] += 1
+		print("  compaction ok=%s -> %s" % [ok, str(_agent.get_history()[0]["content"]).left(260).replace("\n", " | ")]))
 	_agent.content_delta.connect(func(text: String) -> void: _content += text)
 	_agent.reasoning_delta.connect(func(text: String) -> void: _reasoning += text)
 	_agent.tool_finished.connect(func(_id: String, tool_name: String, result: String) -> void:
-		print("  tool %s -> %s" % [tool_name, result.left(110).replace("\n", " | ")]))
+		print("  tool %s -> %s" % [tool_name, result.left(150).replace("\n", " | ")]))
 	_agent.failed.connect(func(error: String) -> void: _errors.append(error))
 	_agent.usage_updated.connect(func(usage: Dictionary) -> void: _usage = usage)
 	var started := Time.get_ticks_msec()
-	_agent.send("Create a new scene at res://_selftest/live.tscn with a Node2D root named Main. Add a Sprite2D child called Hero at position (64, 32). Write a script res://_selftest/hero.gd that extends Sprite2D and rotates the sprite over time with an exported speed, attach it to Hero, and save the scene.")
+	_agent.send("Build a tiny test in res://_selftest: a scene live.tscn with a Node2D root named Main containing a CharacterBody2D called Hero with a 32x32 rectangle collision shape. Create input actions move_left (A) and move_right (D). Write hero.gd so Hero moves horizontally with those actions and prints HERO_READY when it starts, and attach it. Save the scene, run it, check the game output to confirm HERO_READY was printed and there are no errors, then stop the game.")
 	await _agent.turn_finished
 
 	_check(_errors.is_empty(), "errors: %s" % str(_errors))
-	var root := EditorInterface.get_edited_scene_root()
-	_check(root != null and root.scene_file_path == TEST_DIR + "/live.tscn" and root.name == "Main", "scene root is wrong")
-	var hero: Sprite2D = root.get_node_or_null("Hero") as Sprite2D if root else null
-	_check(hero != null, "Hero node missing")
-	if hero:
-		_check(hero.position == Vector2(64, 32), "Hero.position = %s" % hero.position)
-		_check(hero.get_script() != null and hero.get_script().resource_path == TEST_DIR + "/hero.gd", "Hero script missing")
+	var saved := FileAccess.get_file_as_string(TEST_DIR + "/live.tscn")
+	_check("type=\"CharacterBody2D\"" in saved and "RectangleShape2D" in saved and "size = Vector2(32, 32)" in saved, "scene:\n%s" % saved)
+	_check("hero.gd" in saved, "script not attached in the saved scene")
+	_check(ProjectSettings.has_setting("input/move_left") and ProjectSettings.has_setting("input/move_right"), "input actions missing")
 	var source := FileAccess.get_file_as_string(TEST_DIR + "/hero.gd")
-	_check("extends Sprite2D" in source and "@export" in source, "hero.gd:\n%s" % source)
-	_check("[node name=\"Hero\" type=\"Sprite2D\"" in FileAccess.get_file_as_string(TEST_DIR + "/live.tscn"), "scene was not saved with Hero")
+	_check("HERO_READY" in source and "move_left" in source, "hero.gd:\n%s" % source)
+	_check(not EditorInterface.is_playing_scene(), "the game was left running")
+	if OS.get_environment("MAXWELL_LIVE_CONTEXT").to_int() > 0:
+		_check(compactions[0] > 0, "the small context budget never triggered a compaction")
 
-	print("  reasoning chars: %d, usage: %s, seconds: %.1f" % [_reasoning.length(), str(_usage), (Time.get_ticks_msec() - started) / 1000.0])
-	print("  reply: %s" % _content.strip_edges().left(300).replace("\n", " | "))
-	print("  hero.gd: %s" % source.strip_edges().replace("\n", " | "))
+	print("  usage: %s, seconds: %.1f, compactions: %d" % [str(_usage), (Time.get_ticks_msec() - started) / 1000.0, compactions[0]])
+	print("  reply: %s" % _content.strip_edges().right(400).replace("\n", " | "))
+	EditorInterface.stop_playing_scene()
 	_wipe()
+	for action in ["move_left", "move_right"]:
+		ProjectSettings.clear("input/" + action)
+	var restore := FileAccess.open("res://project.godot", FileAccess.WRITE)
+	restore.store_string(project_file)
+	restore.close()
 	print("LIVE %s %s" % [model, "PASS" if _failures.is_empty() else "FAIL: " + str(_failures)])
 	get_tree().quit(0 if _failures.is_empty() else 1)
 
@@ -80,6 +90,7 @@ func _shoot(base_url: String, out_dir: String) -> void:
 	for i in 120:
 		await get_tree().process_frame
 	_wipe()
+	var project_file := FileAccess.get_file_as_string("res://project.godot")
 	await _mock_reset(base_url)
 	var dock := EditorInterface.get_base_control().find_child("Maxwell", true, false) as Control
 	if dock == null:
@@ -95,6 +106,7 @@ func _shoot(base_url: String, out_dir: String) -> void:
 		holder.current_tab = holder.get_tab_idx_from_control(dock)
 	for i in 10:
 		await get_tree().process_frame
+	dock.call("_on_new_chat")
 	var agent: Node = dock.get("_agent")
 	agent.config_override = {
 		"api_key": "test-key", "base_url": base_url, "model": "MiniMax-M4",
@@ -117,6 +129,23 @@ func _shoot(base_url: String, out_dir: String) -> void:
 	for i in 20:
 		await get_tree().process_frame
 	await _save_shot(dock, out_dir.path_join("finished.png"))
+	# The chat must come back from disk the way it was.
+	var rows_before: int = dock.get("_log").get_child_count()
+	dock.call("_clear_log")
+	agent.reset()
+	for i in 5:
+		await get_tree().process_frame
+	var restored: bool = dock.call("_restore_chat")
+	dock.call("_update_status")
+	for i in 20:
+		await get_tree().process_frame
+	await _save_shot(dock, out_dir.path_join("restored.png"))
+	print("SHOT restore=%s rows before=%d after=%d history=%d" % [restored, rows_before, dock.get("_log").get_child_count(), agent.get_history().size()])
+	dock.call("_on_new_chat")
+	ProjectSettings.clear("input/selftest_jump")
+	var restore := FileAccess.open("res://project.godot", FileAccess.WRITE)
+	restore.store_string(project_file)
+	restore.close()
 	_wipe()
 	print("SHOT DONE parent=%s size=%s" % [dock.get_parent().get_class(), dock.size])
 	get_tree().quit(0)
@@ -133,6 +162,8 @@ func _run(base_url: String) -> void:
 	for i in 30:
 		await get_tree().process_frame
 	_wipe()
+	# The test adds an input action; put the project file back afterwards.
+	var project_file := FileAccess.get_file_as_string("res://project.godot")
 
 	_agent = Agent.new()
 	add_child(_agent)
@@ -154,7 +185,7 @@ func _run(base_url: String) -> void:
 	await _agent.turn_finished
 
 	_check(_errors.is_empty(), "turn reported errors: %s" % str(_errors))
-	_check(_results.size() == 14, "expected 14 tool results, got %d" % _results.size())
+	_check(_results.size() == 27, "expected 27 tool results, got %d" % _results.size())
 	_check("Maxwell Dev" in _result("call_a1"), "get_project_info: %s" % _result("call_a1"))
 	_check(_result("call_a2").begins_with("Created and opened"), "create_scene: %s" % _result("call_a2"))
 	_check("parses without errors" in _result("call_a3"), "write_file: %s" % _result("call_a3"))
@@ -170,9 +201,21 @@ func _run(base_url: String) -> void:
 	_check("protected" in _result("call_b10"), "write into the addon was not refused: %s" % _result("call_b10"))
 	_check(_result("call_b11").begins_with("Saved"), "save_scene: %s" % _result("call_b11"))
 
-	var expected_approvals := ["create_scene", "write_file", "add_node", "set_node_property", "attach_script", "edit_file", "set_node_property", "write_file", "save_scene"]
+	_check("bad.gd line 4: Cannot assign a value of type" in _result("call_c1") and "bad.gd line 5: Identifier \"undefined_thing\"" in _result("call_c1"), "parse error details: %s" % _result("call_c1"))
+	_check(_result("call_c4").begins_with("Set Zone/Shape.shape to a new RectangleShape2D"), "set_node_resource: %s" % _result("call_c4"))
+	_check(_result("call_c5").begins_with("Connected Zone.body_entered to Player._on_zone_body_entered()") and "does not define" in _result("call_c5"), "connect_signal: %s" % _result("call_c5"))
+	_check("Its path is now Trigger" in _result("call_c6"), "rename_node: %s" % _result("call_c6"))
+	_check("Its path is now Group/Trigger" in _result("call_c8"), "move_node: %s" % _result("call_c8"))
+	_check(_result("call_c9") == "Added input action 'selftest_jump' bound to Space, mouse left.", "add_input_action: %s" % _result("call_c9"))
+	_check(_result("call_c11").begins_with("Added an instance of res://_selftest/coin.tscn at Coin1"), "instantiate_scene: %s" % _result("call_c11"))
+	_check(_result("call_c12").begins_with("Saved"), "second save_scene: %s" % _result("call_c12"))
+	_check("The game is not running." in _result("call_c13"), "get_game_output: %s" % _result("call_c13"))
+	_check(ProjectSettings.has_setting("input/selftest_jump"), "input action was not stored")
+
+	var expected_approvals := ["create_scene", "write_file", "add_node", "set_node_property", "attach_script", "edit_file", "set_node_property", "write_file", "save_scene",
+		"write_file", "add_node", "add_node", "set_node_resource", "connect_signal", "rename_node", "add_node", "move_node", "add_input_action", "write_file", "instantiate_scene", "save_scene"]
 	_check(_approvals == expected_approvals, "approvals asked: %s" % str(_approvals))
-	_check(_reasoning == "The user wants a player. I will create the scene and the script.Now the node.", "reasoning: %s" % _reasoning)
+	_check(_reasoning == "The user wants a player. I will create the scene and the script.Now the node.More scene work.", "reasoning: %s" % _reasoning)
 	_check(_content.ends_with("¡a jugar! ñ€😀\n\n```gdscript\nvar a := [1, 2]\n```\n"), "content was mangled: %s" % _content)
 	_check(int(_usage.get("prompt_tokens", 0)) == 1234, "usage: %s" % str(_usage))
 
@@ -186,6 +229,10 @@ func _run(base_url: String) -> void:
 			_check(player.get_script() != null, "Player has no script")
 	var saved := FileAccess.get_file_as_string(TEST_DIR + "/level.tscn")
 	_check("[node name=\"Player\" type=\"Sprite2D\"" in saved, "saved scene has no Player:\n%s" % saved)
+	_check("[node name=\"Shape\" type=\"CollisionShape2D\" parent=\"Group/Trigger\"" in saved, "moved subtree was not saved:\n%s" % saved)
+	_check("[sub_resource type=\"RectangleShape2D\"" in saved and "size = Vector2(32, 64)" in saved, "shape resource was not saved:\n%s" % saved)
+	_check("[connection signal=\"body_entered\" from=\"Group/Trigger\" to=\"Player\" method=\"_on_zone_body_entered\"]" in saved, "connection was not saved:\n%s" % saved)
+	_check("[node name=\"Coin1\" parent=\".\"" in saved and "instance=ExtResource(" in saved, "instance was not saved:\n%s" % saved)
 
 	var bbcode := Markdown.to_bbcode(_content)
 	_check("[b]Player[/b]" in bbcode and "[code]speed[/code]" in bbcode and "var a := [lb]1, 2]" in bbcode, "markdown: %s" % bbcode)
@@ -221,6 +268,31 @@ func _run(base_url: String) -> void:
 	await reject_agent.turn_finished
 	_check(_errors.is_empty(), "turn after a stop failed: %s" % str(_errors))
 
+	# --- Compaction: automatic in the middle of a turn, then by hand -------
+	await _mock_reset(base_url)
+	_wipe()
+	reject_agent.reset()
+	_errors.clear()
+	_content = ""
+	var compactions := [0, 0]
+	reject_agent.compaction_started.connect(func() -> void: compactions[0] += 1)
+	reject_agent.compaction_finished.connect(func(ok: bool) -> void: compactions[1] += 1 if ok else 0)
+	reject_agent.config_override["context_window"] = 1000  # The mock reports 1290 tokens used.
+	reject_agent.send("Make me a player.")
+	await reject_agent.turn_finished
+	_check(_errors.is_empty(), "turn with compaction failed: %s" % str(_errors))
+	_check(compactions[0] >= 2 and compactions[0] == compactions[1], "compactions started/finished: %s" % str(compactions))
+	_check(not "SUMMARY" in _content and _content.ends_with("```\n"), "summary leaked into the reply or the turn did not finish: %s" % _content)
+	_check(FileAccess.file_exists(TEST_DIR + "/coin.tscn"), "the turn did not continue after compacting")
+	reject_agent.config_override["context_window"] = 0
+	reject_agent.compact()
+	await reject_agent.turn_finished
+	var history: Array = reject_agent.get_history()
+	_check(history.size() == 2 and "SUMMARY: the user asked for a player" in str(history[0]["content"]) and history[1]["role"] == "assistant", "manual compaction history: %s" % str(history))
+	reject_agent.send("And now?")
+	await reject_agent.turn_finished
+	_check(_errors.is_empty(), "turn after manual compaction failed: %s" % str(_errors))
+
 	# --- A bad key ----------------------------------------------------------
 	reject_agent.reset()
 	_errors.clear()
@@ -238,6 +310,10 @@ func _run(base_url: String) -> void:
 	_check(_errors.size() == 1, "connection failure error: %s" % str(_errors))
 
 	_wipe()
+	ProjectSettings.clear("input/selftest_jump")
+	var restore := FileAccess.open("res://project.godot", FileAccess.WRITE)
+	restore.store_string(project_file)
+	restore.close()
 	if _failures.is_empty():
 		print("SELFTEST PASS")
 	else:

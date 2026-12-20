@@ -19,6 +19,8 @@ const PROTECTED_DIRS := ["res://.godot/", "res://addons/maxwell/"]
 const MUTATING := [
 	"write_file", "edit_file", "create_scene", "add_node", "remove_node",
 	"set_node_property", "attach_script", "save_scene", "run_scene",
+	"instantiate_scene", "set_node_resource", "connect_signal", "rename_node",
+	"move_node", "add_input_action", "set_main_scene", "add_autoload",
 ]
 
 
@@ -87,11 +89,54 @@ static func definitions() -> Array:
 			"node_path": _p("string", "Path relative to the scene root. Use . for the root."),
 			"script_path": _p("string", "Script path, e.g. res://scripts/player.gd."),
 		}, ["node_path", "script_path"]),
+		_def("instantiate_scene", "Add an instance of another scene file as a child node in the open scene. Undoable with Ctrl+Z.", {
+			"parent_path": _p("string", "Parent path relative to the scene root. Use . for the root."),
+			"scene_path": _p("string", "The scene to instance, e.g. res://scenes/enemy.tscn."),
+			"name": _p("string", "Name for the instance. Defaults to the scene's root name."),
+		}, ["parent_path", "scene_path"]),
+		_def("set_node_resource", "Create a new built-in resource and assign it to a node property, e.g. a RectangleShape2D for a CollisionShape2D's shape, or a StandardMaterial3D. For resources saved as files use set_node_property with the res:// path instead. Undoable with Ctrl+Z.", {
+			"node_path": _p("string", "Path relative to the scene root. Use . for the root."),
+			"property": _p("string", "Property that holds the resource, e.g. shape."),
+			"resource_type": _p("string", "Resource class to create, e.g. RectangleShape2D."),
+			"properties": {"type": "object", "description": "Properties to set on the new resource. Each value is a GDScript expression in a string, e.g. {\"size\": \"Vector2(32, 64)\"}."},
+		}, ["node_path", "property", "resource_type"]),
+		_def("connect_signal", "Connect a signal of a node in the open scene to a method of another node. The connection is saved with the scene. Undoable with Ctrl+Z.", {
+			"source_path": _p("string", "Node that emits the signal."),
+			"signal": _p("string", "Signal name, e.g. pressed or body_entered."),
+			"target_path": _p("string", "Node whose script has the method."),
+			"method": _p("string", "Method to call, e.g. _on_button_pressed."),
+		}, ["source_path", "signal", "target_path", "method"]),
+		_def("rename_node", "Rename a node in the open scene. Undoable with Ctrl+Z.", {
+			"node_path": _p("string", "Path relative to the scene root."),
+			"new_name": _p("string", "The new name."),
+		}, ["node_path", "new_name"]),
+		_def("move_node", "Move a node in the open scene under a different parent, or to a different position among its siblings. Undoable with Ctrl+Z.", {
+			"node_path": _p("string", "Path relative to the scene root."),
+			"new_parent_path": _p("string", "The new parent. Use . for the root. Defaults to the current parent."),
+			"index": _p("integer", "Position among the new siblings. Defaults to last."),
+		}, ["node_path"]),
 		_def("save_scene", "Save the scene currently open in the editor.", {}),
 		_def("run_scene", "Run the project so the user can test it. Runs the main scene unless a path is given.", {
 			"path": _p("string", "Scene to run instead of the main scene."),
 		}),
 		_def("stop_scene", "Stop the running project.", {}),
+		_def("get_game_output", "Read the log of the game's last run: everything it printed plus its errors and warnings with script and line. Call it after run_scene to see what happened. The game only writes its log when it closes, so by default this lets the game run for wait_seconds, stops it, and then reads the log.", {
+			"wait_seconds": _p("number", "Seconds to let the game run before stopping it and reading. Defaults to 3, at most 20."),
+			"keep_running": _p("boolean", "Leave the game running instead of stopping it. The log will usually be empty or incomplete until it stops. Defaults to false."),
+			"lines": _p("integer", "How many lines from the end of the log to return. Defaults to 80."),
+		}),
+		_def("add_input_action", "Add an input action to the project's Input Map, or replace its bindings if it exists.", {
+			"action": _p("string", "Action name, e.g. move_left or jump."),
+			"keys": {"type": "array", "items": {"type": "string"}, "description": "Keyboard keys by name, e.g. [\"A\", \"Left\"] or [\"Space\"]."},
+			"mouse_buttons": {"type": "array", "items": {"type": "string"}, "description": "Mouse buttons: left, right or middle."},
+		}, ["action"]),
+		_def("set_main_scene", "Set the scene the project starts with.", {
+			"path": _p("string", "Scene path, e.g. res://scenes/main.tscn."),
+		}, ["path"]),
+		_def("add_autoload", "Register a script or scene as an autoload singleton, available everywhere by its name.", {
+			"name": _p("string", "Global name, e.g. GameState."),
+			"path": _p("string", "Script or scene path."),
+		}, ["name", "path"]),
 	]
 
 
@@ -116,6 +161,15 @@ static func execute(tool_name: String, args: Dictionary) -> String:
 		"save_scene": result = _save_scene()
 		"run_scene": result = _run_scene(args)
 		"stop_scene": result = _stop_scene()
+		"instantiate_scene": result = _instantiate_scene(args)
+		"set_node_resource": result = _set_node_resource(args)
+		"connect_signal": result = _connect_signal(args)
+		"rename_node": result = _rename_node(args)
+		"move_node": result = _move_node(args)
+		"get_game_output": result = _get_game_output(args)
+		"add_input_action": result = _add_input_action(args)
+		"set_main_scene": result = _set_main_scene(args)
+		"add_autoload": result = _add_autoload(args)
 		_: result = "Error: unknown tool '%s'." % tool_name
 	if result.length() > MAX_RESULT_CHARS:
 		result = result.substr(0, MAX_RESULT_CHARS) + "\n… (output truncated)"
@@ -124,6 +178,21 @@ static func execute(tool_name: String, args: Dictionary) -> String:
 
 ## One-line description of a call for the chat UI.
 static func summarize(tool_name: String, args: Dictionary) -> String:
+	match tool_name:
+		"instantiate_scene":
+			return "instantiate_scene  %s under %s" % [args.get("scene_path", "?"), args.get("parent_path", ".")]
+		"set_node_resource":
+			return "set_node_resource  %s.%s = new %s" % [args.get("node_path", "."), args.get("property", "?"), args.get("resource_type", "?")]
+		"connect_signal":
+			return "connect_signal  %s.%s -> %s.%s()" % [args.get("source_path", "?"), args.get("signal", "?"), args.get("target_path", "?"), args.get("method", "?")]
+		"rename_node":
+			return "rename_node  %s -> %s" % [args.get("node_path", "?"), args.get("new_name", "?")]
+		"move_node":
+			return "move_node  %s -> %s" % [args.get("node_path", "?"), args.get("new_parent_path", "(same parent)")]
+		"add_input_action":
+			return "add_input_action  %s: %s" % [args.get("action", "?"), ", ".join(PackedStringArray(args.get("keys", []) + args.get("mouse_buttons", [])))]
+		"add_autoload":
+			return "add_autoload  %s = %s" % [args.get("name", "?"), args.get("path", "?")]
 	for key in ["path", "node_path", "class_name", "query", "script_path"]:
 		if args.has(key):
 			var detail := str(args[key])
@@ -362,17 +431,45 @@ static func _save_text(path: String, content: String) -> String:
 	return ""
 
 
-## Parses a GDScript file that was just written. The parser's messages only go
-## to the editor's Output panel, so this can report that it failed, not why.
+## Parses a GDScript file that was just written and reports its errors.
 static func _check_script(path: String) -> String:
 	if path.get_extension().to_lower() != "gd":
 		return ""
 	var script := GDScript.new()
 	script.source_code = FileAccess.get_file_as_string(path)
-	var err := script.reload()
-	if err == OK:
+	if script.reload() == OK:
 		return " The script parses without errors."
-	return " WARNING: the script has a parse error (%s). The details are in the editor's Output panel, which you cannot see: re-read the file, look for the mistake and fix it." % error_string(err)
+	var errors := _parse_errors(path)
+	if errors.is_empty():
+		return " WARNING: the script has a parse error, but its details could not be read. Re-read the file, look for the mistake and fix it."
+	return " WARNING: the script has errors, fix them:\n%s" % "\n".join(errors)
+
+
+## The parser only reports that it failed, not why: its messages go to the
+## Output panel. To get them, run the engine's own script check in a separate
+## headless process and read what it prints. Takes a fraction of a second.
+static func _parse_errors(path: String) -> PackedStringArray:
+	var output: Array = []
+	var args := ["--headless", "--path", ProjectSettings.globalize_path("res://"), "--check-only", "--script", path]
+	OS.execute(OS.get_executable_path(), args, output, true)
+	var errors := PackedStringArray()
+	var message := ""
+	var location := RegEx.create_from_string("\\((res://[^:\\)]+):(\\d+)\\)")
+	for line in "\n".join(PackedStringArray(output)).split("\n"):
+		line = line.strip_edges()
+		if line.begins_with("SCRIPT ERROR:"):
+			message = line.trim_prefix("SCRIPT ERROR:").strip_edges().trim_prefix("Parse Error:").strip_edges()
+		elif line.begins_with("at:") and not message.is_empty():
+			var found := location.search(line)
+			var entry := message
+			if found:
+				entry = "%s line %s: %s" % [found.get_string(1), found.get_string(2), message]
+			if not entry in errors:
+				errors.append(entry)
+			message = ""
+		if errors.size() >= 20:
+			break
+	return errors
 
 
 # --- Class reference --------------------------------------------------------
@@ -604,7 +701,8 @@ static func _remove_node(args: Dictionary) -> String:
 	undo.add_do_method(parent, "remove_child", node)
 	undo.add_undo_method(parent, "add_child", node, true)
 	undo.add_undo_method(parent, "move_child", node, index)
-	undo.add_undo_method(node, "set_owner", root)
+	for owned in _owned_nodes(node, root):
+		undo.add_undo_method(owned, "set_owner", root)
 	undo.add_undo_reference(node)
 	undo.commit_action()
 	return "Removed %s." % path
@@ -718,12 +816,12 @@ static func _run_scene(args: Dictionary) -> String:
 		if str(ProjectSettings.get_setting("application/run/main_scene", "")).is_empty():
 			return "Error: the project has no main scene. Pass a scene path."
 		EditorInterface.play_main_scene()
-		return "Running the main scene. You cannot see the game or its output; ask the user what happened."
+		return "Running the main scene. Call get_game_output to let it run a few seconds, stop it and read what it printed and its errors."
 	var path := _clean_path(raw)
 	if path.is_empty() or not FileAccess.file_exists(path):
 		return "Error: scene not found: %s" % raw
 	EditorInterface.play_custom_scene(path)
-	return "Running %s. You cannot see the game or its output; ask the user what happened." % path
+	return "Running %s. Call get_game_output to let it run a few seconds, stop it and read what it printed and its errors." % path
 
 
 static func _stop_scene() -> String:
@@ -731,3 +829,250 @@ static func _stop_scene() -> String:
 		return "Nothing is running."
 	EditorInterface.stop_playing_scene()
 	return "Stopped."
+
+
+## `node` and the descendants that belong to the scene. Removing a node from
+## the tree clears their owner, so it has to be set again when it comes back.
+static func _owned_nodes(node: Node, root: Node) -> Array[Node]:
+	var out: Array[Node] = [node]
+	for child in node.get_children():
+		if child.owner == root:
+			out.append_array(_owned_nodes(child, root))
+	return out
+
+
+static func _instantiate_scene(args: Dictionary) -> String:
+	var parent := _find_node(args.get("parent_path", "."))
+	if parent == null:
+		return _node_error(args.get("parent_path", "."))
+	var path := _clean_path(args.get("scene_path", ""))
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return "Error: scene not found: %s" % str(args.get("scene_path", ""))
+	var root := _scene_root()
+	if path == root.scene_file_path:
+		return "Error: a scene cannot contain an instance of itself."
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return "Error: %s is not a scene." % path
+	var node := packed.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
+	if node == null:
+		return "Error: could not instantiate %s." % path
+	var node_name := str(args.get("name", "")).strip_edges()
+	if not node_name.is_empty():
+		node.name = node_name
+	var undo := EditorInterface.get_editor_undo_redo()
+	undo.create_action("Maxwell: Instance %s" % path.get_file())
+	undo.add_do_method(parent, "add_child", node, true)
+	undo.add_do_method(node, "set_owner", root)
+	undo.add_do_reference(node)
+	undo.add_undo_method(parent, "remove_child", node)
+	undo.commit_action()
+	return "Added an instance of %s at %s." % [path, _rel_path(node)]
+
+
+static func _set_node_resource(args: Dictionary) -> String:
+	var node := _find_node(args.get("node_path", "."))
+	if node == null:
+		return _node_error(args.get("node_path", "."))
+	var property := str(args.get("property", ""))
+	if not property in node:
+		return "Error: %s (%s) has no property '%s'." % [_rel_path(node), node.get_class(), property]
+	if _property_type(node, property) != TYPE_OBJECT:
+		return "Error: %s.%s does not hold a resource. Use set_node_property." % [node.get_class(), property]
+	var type := str(args.get("resource_type", ""))
+	if not ClassDB.class_exists(type) or not ClassDB.can_instantiate(type) or not ClassDB.is_parent_class(type, "Resource"):
+		return "Error: '%s' is not a resource class that can be created." % type
+	var resource := ClassDB.instantiate(type) as Resource
+	var props: Variant = args.get("properties", {})
+	if typeof(props) == TYPE_DICTIONARY:
+		for key in props:
+			var prop_name := str(key)
+			if not prop_name in resource:
+				return "Error: %s has no property '%s'. Check it with get_class_info." % [type, prop_name]
+			var prop_type := TYPE_NIL
+			for info in resource.get_property_list():
+				if info["name"] == prop_name:
+					prop_type = int(info["type"])
+			var parsed := _parse_value(props[key], resource.get(prop_name), prop_type)
+			if parsed.has("error"):
+				return "Error in %s: %s" % [prop_name, parsed["error"]]
+			resource.set(prop_name, parsed["value"])
+	var undo := EditorInterface.get_editor_undo_redo()
+	undo.create_action("Maxwell: Set %s.%s" % [node.name, property])
+	undo.add_do_property(node, property, resource)
+	undo.add_undo_property(node, property, node.get(property))
+	undo.commit_action()
+	if node.get(property) != resource:
+		return "Error: %s.%s did not accept a %s." % [node.get_class(), property, type]
+	return "Set %s.%s to a new %s." % [_rel_path(node), property, type]
+
+
+static func _connect_signal(args: Dictionary) -> String:
+	var source := _find_node(args.get("source_path", ""))
+	if source == null:
+		return _node_error(args.get("source_path", ""))
+	var target := _find_node(args.get("target_path", ""))
+	if target == null:
+		return _node_error(args.get("target_path", ""))
+	var signal_name := str(args.get("signal", ""))
+	var method := str(args.get("method", ""))
+	if not source.has_signal(signal_name):
+		return "Error: %s (%s) has no signal '%s'. Check it with get_class_info." % [_rel_path(source), source.get_class(), signal_name]
+	if method.is_empty():
+		return "Error: method is empty."
+	var callable := Callable(target, method)
+	if source.is_connected(signal_name, callable):
+		return "%s.%s is already connected to %s.%s()." % [_rel_path(source), signal_name, _rel_path(target), method]
+	var undo := EditorInterface.get_editor_undo_redo()
+	undo.create_action("Maxwell: Connect %s" % signal_name)
+	undo.add_do_method(source, "connect", signal_name, callable, CONNECT_PERSIST)
+	undo.add_undo_method(source, "disconnect", signal_name, callable)
+	undo.commit_action()
+	var note := ""
+	var script: Variant = target.get_script()
+	if not script is Script:
+		note = " Note: %s has no script yet, so the method does not exist." % _rel_path(target)
+	else:
+		var names: Array = script.get_script_method_list().map(func(info: Dictionary) -> String: return info["name"])
+		if not method in names:
+			note = " Note: %s does not define %s() yet; add it." % [script.resource_path, method]
+	return "Connected %s.%s to %s.%s().%s" % [_rel_path(source), signal_name, _rel_path(target), method, note]
+
+
+static func _rename_node(args: Dictionary) -> String:
+	var node := _find_node(args.get("node_path", ""))
+	if node == null:
+		return _node_error(args.get("node_path", ""))
+	var new_name := str(args.get("new_name", "")).strip_edges().validate_node_name()
+	if new_name.is_empty():
+		return "Error: new_name is empty."
+	var old_name := str(node.name)
+	if node != _scene_root() and node.get_parent().has_node(NodePath(new_name)):
+		return "Error: there is already a sibling named %s." % new_name
+	var undo := EditorInterface.get_editor_undo_redo()
+	undo.create_action("Maxwell: Rename %s" % old_name)
+	undo.add_do_property(node, "name", new_name)
+	undo.add_undo_property(node, "name", old_name)
+	undo.commit_action()
+	return "Renamed %s to %s. Its path is now %s." % [old_name, node.name, _rel_path(node)]
+
+
+static func _move_node(args: Dictionary) -> String:
+	var node := _find_node(args.get("node_path", ""))
+	if node == null:
+		return _node_error(args.get("node_path", ""))
+	var root := _scene_root()
+	if node == root:
+		return "Error: the scene root cannot be moved."
+	var old_parent := node.get_parent()
+	var new_parent := old_parent
+	if args.has("new_parent_path"):
+		new_parent = _find_node(args["new_parent_path"])
+		if new_parent == null:
+			return _node_error(args["new_parent_path"])
+	if new_parent == node or node.is_ancestor_of(new_parent):
+		return "Error: a node cannot be moved inside itself."
+	if new_parent != old_parent and new_parent.has_node(NodePath(str(node.name))):
+		return "Error: %s already has a child named %s." % [_rel_path(new_parent), node.name]
+	var old_index := node.get_index()
+	var index := int(args.get("index", -1))
+	var owned := _owned_nodes(node, root)
+	var undo := EditorInterface.get_editor_undo_redo()
+	undo.create_action("Maxwell: Move %s" % node.name)
+	if new_parent != old_parent:
+		undo.add_do_method(old_parent, "remove_child", node)
+		undo.add_do_method(new_parent, "add_child", node, true)
+		undo.add_undo_method(new_parent, "remove_child", node)
+		undo.add_undo_method(old_parent, "add_child", node, true)
+	if index >= 0:
+		undo.add_do_method(new_parent, "move_child", node, index)
+	undo.add_undo_method(old_parent, "move_child", node, old_index)
+	for item in owned:
+		undo.add_do_method(item, "set_owner", root)
+		undo.add_undo_method(item, "set_owner", root)
+	undo.commit_action()
+	return "Moved %s. Its path is now %s (index %d)." % [node.name, _rel_path(node), node.get_index()]
+
+
+# --- Running and project settings ------------------------------------------
+
+static func _get_game_output(args: Dictionary) -> String:
+	if not bool(ProjectSettings.get_setting_with_override("debug/file_logging/enable_file_logging")):
+		return "Error: file logging is turned off for this project, so the game's output cannot be read. Ask the user to enable Project Settings > Debug > File Logging > Enable File Logging."
+	var path := str(ProjectSettings.get_setting("debug/file_logging/log_path", "user://logs/godot.log"))
+	var state := "The game is not running."
+	if EditorInterface.is_playing_scene():
+		state = "The game is still running, so its log may be empty or incomplete: it is written when the game stops."
+	if not FileAccess.file_exists(path):
+		return "%s There is no log yet: the project has not been run, or it has not started writing." % state
+	var lines := FileAccess.get_file_as_string(path).strip_edges().split("\n")
+	var count := clampi(int(args.get("lines", 80)), 1, 400)
+	var skipped := maxi(lines.size() - count, 0)
+	var out := "%s Log of the last run" % state
+	if skipped > 0:
+		out += " (last %d of %d lines)" % [count, lines.size()]
+	return out + ":\n" + "\n".join(lines.slice(skipped))
+
+
+static func _add_input_action(args: Dictionary) -> String:
+	var action := str(args.get("action", "")).strip_edges()
+	if action.is_empty() or " " in action or "/" in action:
+		return "Error: the action name must not be empty or contain spaces or slashes."
+	var events: Array = []
+	var described: Array[String] = []
+	var keys: Variant = args.get("keys", [])
+	if typeof(keys) == TYPE_ARRAY:
+		for key in keys:
+			var keycode := OS.find_keycode_from_string(str(key))
+			if keycode == KEY_NONE:
+				return "Error: '%s' is not a key name. Use names like A, Space, Left, Enter, Shift, Escape." % str(key)
+			var event := InputEventKey.new()
+			event.physical_keycode = keycode
+			events.append(event)
+			described.append(OS.get_keycode_string(keycode))
+	var buttons: Variant = args.get("mouse_buttons", [])
+	if typeof(buttons) == TYPE_ARRAY:
+		var known := {"left": MOUSE_BUTTON_LEFT, "right": MOUSE_BUTTON_RIGHT, "middle": MOUSE_BUTTON_MIDDLE}
+		for button in buttons:
+			var button_name := str(button).to_lower()
+			if not known.has(button_name):
+				return "Error: '%s' is not a mouse button. Use left, right or middle." % str(button)
+			var event := InputEventMouseButton.new()
+			event.button_index = known[button_name]
+			events.append(event)
+			described.append("mouse " + button_name)
+	if events.is_empty():
+		return "Error: give at least one key or mouse button."
+	var existed := ProjectSettings.has_setting("input/" + action)
+	ProjectSettings.set_setting("input/" + action, {"deadzone": 0.2, "events": events})
+	var err := ProjectSettings.save()
+	if err != OK:
+		return "Error: could not save the project settings (%s)." % error_string(err)
+	return "%s input action '%s' bound to %s." % ["Replaced" if existed else "Added", action, ", ".join(described)]
+
+
+static func _set_main_scene(args: Dictionary) -> String:
+	var path := _clean_path(args.get("path", ""))
+	if path.is_empty() or not FileAccess.file_exists(path) or not path.get_extension().to_lower() in ["tscn", "scn"]:
+		return "Error: scene not found: %s" % str(args.get("path", ""))
+	ProjectSettings.set_setting("application/run/main_scene", path)
+	var err := ProjectSettings.save()
+	if err != OK:
+		return "Error: could not save the project settings (%s)." % error_string(err)
+	return "The main scene is now %s." % path
+
+
+static func _add_autoload(args: Dictionary) -> String:
+	var autoload_name := str(args.get("name", "")).strip_edges()
+	if not autoload_name.is_valid_ascii_identifier():
+		return "Error: '%s' is not a valid name. Use letters, digits and underscores." % autoload_name
+	if ClassDB.class_exists(autoload_name):
+		return "Error: '%s' is already the name of an engine class." % autoload_name
+	var path := _clean_path(args.get("path", ""))
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return "Error: file not found: %s" % str(args.get("path", ""))
+	ProjectSettings.set_setting("autoload/" + autoload_name, "*" + path)
+	var err := ProjectSettings.save()
+	if err != OK:
+		return "Error: could not save the project settings (%s)." % error_string(err)
+	return "Registered the autoload %s = %s. The editor may need a project reload before scripts that use it stop showing errors." % [autoload_name, path]

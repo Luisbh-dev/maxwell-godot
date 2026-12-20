@@ -39,6 +39,24 @@ const STEPS = [
       call(10, "call_b11", "save_scene", {}),
     ],
   },
+  {
+    reasoning: "More scene work.",
+    calls: [
+      call(0, "call_c1", "write_file", { path: "res://_selftest/bad.gd", content: 'extends Node2D\n\nfunc _ready() -> void:\n\tvar x: int = "hello"\n\tprint(undefined_thing)\n' }),
+      call(1, "call_c2", "add_node", { parent_path: ".", type: "Area2D", name: "Zone" }),
+      call(2, "call_c3", "add_node", { parent_path: "Zone", type: "CollisionShape2D", name: "Shape" }),
+      call(3, "call_c4", "set_node_resource", { node_path: "Zone/Shape", property: "shape", resource_type: "RectangleShape2D", properties: { size: "Vector2(32, 64)" } }),
+      call(4, "call_c5", "connect_signal", { source_path: "Zone", signal: "body_entered", target_path: "Player", method: "_on_zone_body_entered" }),
+      call(5, "call_c6", "rename_node", { node_path: "Zone", new_name: "Trigger" }),
+      call(6, "call_c7", "add_node", { parent_path: ".", type: "Node2D", name: "Group" }),
+      call(7, "call_c8", "move_node", { node_path: "Trigger", new_parent_path: "Group" }),
+      call(8, "call_c9", "add_input_action", { action: "selftest_jump", keys: ["Space"], mouse_buttons: ["left"] }),
+      call(9, "call_c10", "write_file", { path: "res://_selftest/coin.tscn", content: '[gd_scene format=3]\n\n[node name="Coin" type="Node2D"]\n' }),
+      call(10, "call_c11", "instantiate_scene", { parent_path: ".", scene_path: "res://_selftest/coin.tscn", name: "Coin1" }),
+      call(11, "call_c12", "save_scene", {}),
+      call(12, "call_c13", "get_game_output", { wait_seconds: 0 }),
+    ],
+  },
   { content: "Listo: creé **Player** con `speed` — ¡a jugar! ñ€😀\n\n```gdscript\nvar a := [1, 2]\n```\n" },
 ];
 
@@ -126,6 +144,12 @@ http
       } catch (e) {
         res.writeHead(400);
         return res.end(JSON.stringify({ error: { message: "body is not JSON" } }));
+      }
+      const system = (body.messages && body.messages[0] && body.messages[0].content) || "";
+      if (system.startsWith("You are compacting")) {
+        console.log("compaction request, transcript chars=" + body.messages[1].content.length);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        return writeChopped(res, buildStream({ reasoning: "Summarizing.", content: "SUMMARY: the user asked for a player; a Level scene with a Player sprite exists." }), () => res.end());
       }
       const problems = validate(body);
       if (problems.length) {

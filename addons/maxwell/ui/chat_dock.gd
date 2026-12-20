@@ -15,6 +15,8 @@ var _quota_request: HTTPRequest
 
 var _model_picker: OptionButton
 var _effort_picker: OptionButton
+var _context_picker: OptionButton
+var _compact_button: Button
 var _scroll: ScrollContainer
 var _log: VBoxContainer
 var _status: Label
@@ -47,8 +49,9 @@ var _thinking_dirty := false
 # call_id -> {"button": Button, "result": Label, "approval": Control, "summary": String}
 var _tool_rows := {}
 var _stick_to_bottom := true
-var _tokens_text := ""
+var _last_usage := {}
 var _quota_text := ""
+var _compacting_note: Label
 
 
 func _ready() -> void:
@@ -73,6 +76,8 @@ func _ready() -> void:
 	_agent.usage_updated.connect(_on_usage_updated)
 	_agent.turn_finished.connect(_on_turn_finished)
 	_agent.failed.connect(_on_failed)
+	_agent.compaction_started.connect(_on_compaction_started)
+	_agent.compaction_finished.connect(_on_compaction_finished)
 
 	_quota_request = HTTPRequest.new()
 	_quota_request.timeout = 15.0
@@ -82,7 +87,9 @@ func _ready() -> void:
 	_build_ui()
 	_build_settings_dialog()
 	_refresh_pickers()
-	_show_welcome()
+	if not _restore_chat():
+		_show_welcome()
+	_update_status()
 	_refresh_quota()
 
 
@@ -117,6 +124,11 @@ func _build_ui() -> void:
 	_effort_picker.item_selected.connect(_on_effort_selected)
 	header.add_child(_effort_picker)
 
+	_context_picker = OptionButton.new()
+	_context_picker.tooltip_text = "Context budget: how much of the conversation the model is sent.\nWhen the conversation gets close to it, Maxwell compacts the older part into a summary.\nA smaller budget is cheaper and faster; a larger one remembers more detail."
+	_context_picker.item_selected.connect(_on_context_selected)
+	header.add_child(_context_picker)
+
 	var new_chat := Button.new()
 	new_chat.tooltip_text = "New chat"
 	_set_icon(new_chat, "New", "New")
@@ -142,12 +154,23 @@ func _build_ui() -> void:
 	_log.add_theme_constant_override("separation", int(8 * _scale))
 	_scroll.add_child(_log)
 
+	var status_row := HBoxContainer.new()
+	add_child(status_row)
+
 	_status = Label.new()
 	_status.add_theme_color_override("font_color", _dim)
 	_status.add_theme_font_size_override("font_size", int(11 * _scale))
 	_status.clip_text = true
-	_status.visible = false
-	add_child(_status)
+	_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	status_row.add_child(_status)
+
+	_compact_button = Button.new()
+	_compact_button.flat = true
+	_compact_button.text = "Compact"
+	_compact_button.tooltip_text = "Summarize the conversation so far to free up context."
+	_compact_button.add_theme_font_size_override("font_size", int(11 * _scale))
+	_compact_button.pressed.connect(_on_compact_pressed)
+	status_row.add_child(_compact_button)
 
 	var input_row := HBoxContainer.new()
 	add_child(input_row)
@@ -307,10 +330,34 @@ func _refresh_pickers() -> void:
 			ids.append(extra)
 	_model_picker.select(maxi(ids.find(current), 0))
 	_effort_picker.select(maxi(Settings.EFFORTS.find(str(Settings.get_value("reasoning_effort"))), 0))
+	_refresh_context_picker()
+
+
+## Offers the context sizes the selected model accepts.
+func _refresh_context_picker() -> void:
+	var limit := Settings.model_context(str(Settings.get_value("model")))
+	var budget := Settings.context_budget(str(Settings.get_value("model")))
+	_context_picker.clear()
+	var selected := 0
+	for size in Settings.CONTEXT_SIZES:
+		if size > limit:
+			continue
+		_context_picker.add_item(_compact(size))
+		_context_picker.set_item_metadata(_context_picker.item_count - 1, size)
+		if size <= budget:
+			selected = _context_picker.item_count - 1
+	_context_picker.select(selected)
 
 
 func _on_model_selected(index: int) -> void:
 	Settings.set_value("model", str(_model_picker.get_item_metadata(index)))
+	_refresh_context_picker()
+	_update_status()
+
+
+func _on_context_selected(index: int) -> void:
+	Settings.set_value("context_window", int(_context_picker.get_item_metadata(index)))
+	_update_status()
 
 
 func _on_effort_selected(index: int) -> void:
@@ -330,10 +377,11 @@ func _on_new_chat() -> void:
 	_agent.reset()
 	_agent.session_allowed.clear()
 	_clear_log()
-	_tokens_text = ""
+	_last_usage = {}
 	_update_status()
 	_show_welcome()
 	_set_busy(false)
+	_save_chat()
 
 
 func _clear_log() -> void:
@@ -373,6 +421,8 @@ func _set_busy(busy: bool) -> void:
 	_send.text = "Stop" if busy else "Send"
 	_model_picker.disabled = busy
 	_effort_picker.disabled = busy
+	_context_picker.disabled = busy
+	_compact_button.disabled = busy
 
 
 func _on_reasoning_delta(text: String) -> void:
@@ -523,9 +573,29 @@ func _on_tool_finished(call_id: String, _tool_name: String, result: String) -> v
 
 
 func _on_usage_updated(usage: Dictionary) -> void:
-	var prompt := int(usage.get("prompt_tokens", 0))
-	var completion := int(usage.get("completion_tokens", 0))
-	_tokens_text = "Context %s · last reply %s tokens" % [_compact(prompt), _compact(completion)]
+	_last_usage = usage
+	_update_status()
+
+
+func _on_compact_pressed() -> void:
+	if _agent.is_busy() or not _agent.has_history():
+		return
+	_set_busy(true)
+	_agent.compact()
+
+
+func _on_compaction_started() -> void:
+	_end_stream_widgets()
+	_compacting_note = _add_note("Compacting the conversation to free up context…", _dim)
+
+
+func _on_compaction_finished(succeeded: bool) -> void:
+	if _compacting_note:
+		if succeeded:
+			_compacting_note.text = "The earlier conversation was compacted into a summary. Maxwell keeps the important details, but not every message."
+		else:
+			_compacting_note.queue_free()
+		_compacting_note = null
 	_update_status()
 
 
@@ -545,6 +615,8 @@ func _on_turn_finished() -> void:
 			row["button"].add_theme_color_override("font_color", _dim)
 	_end_stream_widgets()
 	_set_busy(false)
+	_update_status()
+	_save_chat()
 	_refresh_quota()
 
 
@@ -580,12 +652,13 @@ func _add_user_message(text: String) -> void:
 	_log.add_child(panel)
 
 
-func _add_note(text: String, color: Color) -> void:
+func _add_note(text: String, color: Color) -> Label:
 	var label := Label.new()
 	label.text = text
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	label.add_theme_color_override("font_color", color)
 	_log.add_child(label)
+	return label
 
 
 func _on_scroll_range_changed() -> void:
@@ -603,20 +676,31 @@ func _on_scroll_value_changed(value: float) -> void:
 
 func _update_status() -> void:
 	var parts: Array[String] = []
-	if not _tokens_text.is_empty():
-		parts.append(_tokens_text)
+	var tips: Array[String] = []
+	var used: int = _agent.context_tokens()
+	var budget := Settings.context_budget(str(Settings.get_value("model")))
+	if used > 0:
+		parts.append("Context %s / %s (%d%%)" % [_compact(used), _compact(budget), roundi(100.0 * used / maxi(budget, 1))])
+		tips.append("Context: %d of %d tokens. Compacts automatically at %d%%." % [used, budget, int(Settings.COMPACT_AT * 100)])
+	var prompt := int(_last_usage.get("prompt_tokens", 0))
+	if prompt > 0:
+		var details: Variant = _last_usage.get("prompt_tokens_details")
+		var cached := int(details.get("cached_tokens", 0)) if typeof(details) == TYPE_DICTIONARY else 0
+		parts.append("cache %d%%" % roundi(100.0 * cached / prompt))
+		tips.append("Cache hit: %d of the %d input tokens of the last request were read from the prompt cache, which is cheaper and faster." % [cached, prompt])
+		tips.append("Last reply: %d output tokens." % int(_last_usage.get("completion_tokens", 0)))
 	if not _quota_text.is_empty():
 		parts.append(_quota_text)
 	_status.text = "  ·  ".join(parts)
-	_status.tooltip_text = _status.text
-	_status.visible = not parts.is_empty()
+	_status.tooltip_text = "\n".join(tips)
+	_compact_button.visible = _agent.has_history()
 
 
 static func _compact(value: int) -> String:
 	if value >= 1000000:
-		return "%.1fM" % (value / 1000000.0)
+		return ("%dM" % (value / 1000000)) if value % 1000000 == 0 else "%.1fM" % (value / 1000000.0)
 	if value >= 1000:
-		return "%.1fk" % (value / 1000.0)
+		return ("%dk" % (value / 1000)) if value % 1000 == 0 else "%.1fk" % (value / 1000.0)
 	return str(value)
 
 
@@ -662,3 +746,67 @@ static func _format_quota(entry: Dictionary) -> String:
 	if int(entry.get("current_interval_status", 1)) == 2 or int(entry.get("current_weekly_status", 1)) == 2:
 		text += " — quota exhausted"
 	return text
+
+
+# --- Saved conversation -----------------------------------------------------
+
+## The chat is kept per project in the editor's own data folder (.godot), so
+## it survives an editor restart and stays out of version control.
+static func _chat_path() -> String:
+	return EditorInterface.get_editor_paths().get_project_settings_dir().path_join("maxwell_chat.json")
+
+
+func _save_chat() -> void:
+	var path := _chat_path()
+	if not _agent.has_history():
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		return
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return
+	file.store_string(JSON.stringify({
+		"version": 1,
+		"messages": _agent.get_history(),
+		"context_tokens": _agent.context_tokens(),
+	}))
+	file.close()
+
+
+## Loads the saved conversation and draws it again. Returns false if there
+## was nothing to restore.
+func _restore_chat() -> bool:
+	var path := _chat_path()
+	if not FileAccess.file_exists(path):
+		return false
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if typeof(parsed) != TYPE_DICTIONARY or typeof(parsed.get("messages")) != TYPE_ARRAY or parsed["messages"].is_empty():
+		return false
+	var messages: Array = parsed["messages"]
+	for message in messages:
+		if typeof(message) != TYPE_DICTIONARY or not message.has("role"):
+			return false
+	_agent.set_history(messages, int(parsed.get("context_tokens", 0)))
+
+	for message in _agent.get_history():
+		var content := str(message.get("content", "")).strip_edges()
+		match message["role"]:
+			"user":
+				if content.begins_with(_agent.SUMMARY_HEADER.strip_edges()):
+					_add_note("The earlier conversation was compacted into a summary.", _dim)
+				else:
+					_add_user_message(content)
+			"assistant":
+				if not content.is_empty():
+					var label := _make_rich_label()
+					label.text = Markdown.to_bbcode(content, _accent)
+					_log.add_child(label)
+				if typeof(message.get("tool_calls")) == TYPE_ARRAY:
+					for call in message["tool_calls"]:
+						var fn: Dictionary = call.get("function", {})
+						var args: Variant = JSON.parse_string(str(fn.get("arguments", "{}")))
+						_on_tool_started(str(call.get("id", "")), str(fn.get("name", "")), args if typeof(args) == TYPE_DICTIONARY else {})
+			"tool":
+				_on_tool_finished(str(message.get("tool_call_id", "")), "", content)
+	_add_note("Restored from your last session.", _dim)
+	return true

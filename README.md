@@ -15,16 +15,36 @@ dependencies and adds nothing to your exported game.
 ## What it can do
 
 - **Scripts and files**: list, read, search, create and edit text files in the
-  project. Every script it writes is parsed straight away, so it finds out
-  about a syntax error and fixes it before moving on.
-- **Scenes**: create scenes, add and remove nodes, set properties, attach
-  scripts and save. Scene edits go through the editor's undo history, so
-  Ctrl+Z works on them.
+  project. Every script it writes is checked straight away, and it gets the
+  engine's own error messages with their line numbers, so it fixes mistakes
+  before moving on.
+- **Scenes**: create scenes, add, remove, rename and move nodes, set
+  properties, create resources such as collision shapes and materials,
+  instance other scenes, connect signals, attach scripts and save. Scene edits
+  go through the editor's undo history, so Ctrl+Z works on them.
+- **Project settings**: add input actions, set the main scene and register
+  autoloads.
 - **Class reference**: look up the properties, methods and signals of any
   class in the engine you are running, instead of guessing from memory.
-- **Run the project**: start and stop the main scene or any other scene.
-- **Context**: it knows which scene and script you have open and which nodes
-  are selected.
+- **Run and debug**: run the main scene or any other scene, then read what the
+  game printed and its errors with script and line, and fix what it finds.
+- **Editor awareness**: it knows which scene and script you have open and
+  which nodes are selected.
+- **Conversations that last**: the chat is saved per project and comes back
+  when you reopen the editor.
+
+## Context and cost
+
+Next to the model picker you choose a **context budget** (64k to 1M tokens,
+up to what the model accepts). When the conversation gets close to it, Maxwell
+compacts the older part into a summary and carries on, so long sessions do not
+stop or grow without limit. A smaller budget is cheaper and faster; a larger
+one keeps more detail. The **Compact** button does it on demand.
+
+The status line under the chat shows how much of the budget is in use, the
+**cache hit** of the last request (the share of input tokens MiniMax read from
+its prompt cache, which is cheaper and faster) and, with an M Plan key, how
+much of your allowance is used.
 
 ## You stay in control
 
@@ -34,6 +54,10 @@ tool for the rest of the chat, or turn approvals off in the settings.
 
 Maxwell only touches files inside `res://`, and cannot modify its own addon
 folder or `.godot/`.
+
+Reading the game's output relies on Godot's file logging, which is on by
+default on desktop. To read the log Maxwell stops the game it started, because
+the log is only written when the game closes.
 
 ## Requirements
 

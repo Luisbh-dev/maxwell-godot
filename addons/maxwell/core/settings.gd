@@ -11,11 +11,19 @@ const BASE_URL_US := "https://api-us.minimax.io/v1"
 ## Models served by the MiniMax API. `m_plan` marks the ones included in every
 ## M Plan tier; the others need a pay-as-you-go key.
 const MODELS := [
-	{"id": "MiniMax-M4", "label": "MiniMax M4", "m_plan": true},
-	{"id": "DeepSeek-Flash", "label": "DeepSeek V4.1 Flash", "m_plan": true},
-	{"id": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash", "m_plan": true},
-	{"id": "MiniMax-M4-Highspeed", "label": "MiniMax M4 Highspeed (pay-as-you-go)", "m_plan": false},
+	{"id": "MiniMax-M4", "label": "MiniMax M4", "m_plan": true, "context": 1000000},
+	{"id": "DeepSeek-Flash", "label": "DeepSeek V4.1 Flash", "m_plan": true, "context": 1000000},
+	{"id": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash", "m_plan": true, "context": 1000000},
+	{"id": "MiniMax-M4-Highspeed", "label": "MiniMax M4 Highspeed (pay-as-you-go)", "m_plan": false, "context": 1000000},
 ]
+
+## Context budgets the user can pick from, up to what the model accepts.
+## The conversation is compacted when it gets close to the chosen budget: a
+## smaller one keeps requests cheap and fast, a larger one remembers more.
+const CONTEXT_SIZES := [64000, 128000, 200000, 400000, 1000000]
+const DEFAULT_MODEL_CONTEXT := 1000000
+## Compact once the conversation fills this share of the budget.
+const COMPACT_AT := 0.8
 
 const EFFORTS := ["none", "low", "medium", "high", "xhigh", "max"]
 
@@ -25,6 +33,7 @@ const DEFAULTS := {
 	"model": "MiniMax-M4",
 	"custom_model": "",
 	"reasoning_effort": "medium",
+	"context_window": 200000,
 	"auto_approve": false,
 	"max_output_tokens": 0,
 }
@@ -57,6 +66,7 @@ static func get_config() -> Dictionary:
 		"base_url": str(get_value("base_url")).strip_edges().trim_suffix("/"),
 		"model": str(get_value("model")),
 		"reasoning_effort": str(get_value("reasoning_effort")),
+		"context_window": context_budget(str(get_value("model"))),
 		"auto_approve": bool(get_value("auto_approve")),
 		"max_output_tokens": int(get_value("max_output_tokens")),
 	}
@@ -67,3 +77,17 @@ static func effective_effort(model: String, effort: String) -> String:
 	if effort == "none" and not model.begins_with("DeepSeek"):
 		return "low"
 	return effort
+
+
+## The largest context the model accepts. Unknown models are assumed to take
+## the largest size on offer.
+static func model_context(model: String) -> int:
+	for entry in MODELS:
+		if entry["id"] == model:
+			return int(entry["context"])
+	return DEFAULT_MODEL_CONTEXT
+
+
+## The context budget in effect: the user's choice, capped by the model.
+static func context_budget(model: String) -> int:
+	return mini(int(get_value("context_window")), model_context(model))

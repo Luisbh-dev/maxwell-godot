@@ -13,6 +13,9 @@ signal tool_finished(call_id: String, tool_name: String, result: String)
 ## Emitted for a tool that changes something; answer with resolve_approval().
 signal approval_requested(call_id: String, tool_name: String, args: Dictionary)
 signal usage_updated(usage: Dictionary)
+## The history is being summarized to fit the context budget.
+signal compaction_started
+signal compaction_finished(succeeded: bool)
 signal turn_finished
 signal failed(error: String)
 
@@ -24,6 +27,15 @@ const Settings := preload("res://addons/maxwell/core/settings.gd")
 
 const MAX_STEPS_PER_TURN := 40
 
+const COMPACT_PROMPT := """You are compacting the history of a working session between a user and Maxwell, an AI agent inside the Godot editor, so the session can continue with less context. Write a summary that lets the agent carry on without the original messages. Include:
+- What the user asked for, in their words where it matters, and any preferences or constraints they gave.
+- What was done: every file and scene created or changed (with res:// paths), node names and paths, signals connected, project settings changed.
+- Facts learned about the project that were needed: structure, important classes, functions and names.
+- Problems hit and how they were solved, including errors still open.
+- What was in progress and what remains to be done, in order.
+Be specific and complete rather than short, but leave out pleasantries and tool-call mechanics. Write it in the language the user was using. Output only the summary."""
+const SUMMARY_HEADER := "[The earlier part of this conversation was compacted to save context. Summary of it:]\n\n"
+
 ## When set, used instead of the editor settings (for tests).
 var config_override := {}
 ## Tools the user chose to always allow during this session.
@@ -34,13 +46,22 @@ var _messages: Array = []
 var _busy := false
 var _steps := 0
 var _run_id := 0
+var _context_tokens := 0
+var _compacting := false
+var _manual_compaction := false
+var _kept_after_compaction: Array = []
+var _resume_after_compaction := false
 
 
 func _ready() -> void:
 	_client = ApiClient.new()
 	add_child(_client)
-	_client.reasoning_delta.connect(func(text: String) -> void: reasoning_delta.emit(text))
-	_client.content_delta.connect(func(text: String) -> void: content_delta.emit(text))
+	_client.reasoning_delta.connect(func(text: String) -> void:
+		if not _compacting:
+			reasoning_delta.emit(text))
+	_client.content_delta.connect(func(text: String) -> void:
+		if not _compacting:
+			content_delta.emit(text))
 	_client.completed.connect(_on_completed)
 	_client.failed.connect(_on_failed)
 
@@ -56,6 +77,34 @@ func has_history() -> bool:
 func reset() -> void:
 	stop()
 	_messages.clear()
+	_context_tokens = 0
+
+
+## Tokens the conversation takes up, as last reported by the API.
+func context_tokens() -> int:
+	return _context_tokens
+
+
+func get_history() -> Array:
+	return _messages.duplicate(true)
+
+
+## Restores a saved conversation.
+func set_history(messages: Array, context_tokens_used: int = 0) -> void:
+	stop()
+	_messages = messages.duplicate(true)
+	_repair_history()
+	_context_tokens = context_tokens_used if context_tokens_used > 0 else _estimate_tokens()
+
+
+## Summarizes the conversation now, without waiting for the budget to fill.
+func compact() -> void:
+	if _busy or _messages.size() < 2:
+		return
+	_busy = true
+	_run_id += 1
+	_manual_compaction = true
+	_start_compaction()
 
 
 func send(text: String) -> void:
@@ -74,6 +123,7 @@ func stop() -> void:
 		return
 	_run_id += 1
 	_client.cancel()
+	_end_compaction_state()
 	_repair_history()
 	_busy = false
 	_approval_decided.emit(false)
@@ -91,7 +141,11 @@ func _config() -> Dictionary:
 func _request() -> void:
 	var config := _config()
 	if str(config["api_key"]).is_empty():
-		_on_failed("No API key set. Open the Maxwell settings (gear button) and paste your MiniMax API key.")
+		_on_failed("No API key set. Open the Maxwell settings (tools button) and paste your MiniMax API key.")
+		return
+	var budget := int(config.get("context_window", 0))
+	if budget > 0 and _messages.size() > 3 and _context_tokens > budget * Settings.COMPACT_AT:
+		_start_compaction()
 		return
 	var model := str(config["model"])
 	var payload := {
@@ -110,6 +164,11 @@ func _request() -> void:
 
 
 func _on_completed(message: Dictionary, usage: Dictionary, finish_reason: String) -> void:
+	if _compacting:
+		_finish_compaction(str(message.get("content", "")).strip_edges())
+		return
+	if not usage.is_empty():
+		_context_tokens = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
 	# The complete message goes back as is: the API needs reasoning_content
 	# and tool_calls returned untouched to keep its train of thought.
 	_messages.append(message)
@@ -162,6 +221,20 @@ func _run_tool(call: Dictionary, run: int) -> void:
 		if not approved:
 			result = "The user rejected this action. Do not retry it; ask them what they would like instead."
 
+	if result.is_empty() and tool_name == "get_game_output":
+		# Let the game run for a bit, then stop it: it only writes its log to
+		# disk when it closes.
+		var wait := clampf(float(args.get("wait_seconds", 3.0)), 0.0, 20.0)
+		if wait > 0.0 and EditorInterface.is_playing_scene():
+			await get_tree().create_timer(wait).timeout
+			if run != _run_id:
+				return
+		if EditorInterface.is_playing_scene() and not bool(args.get("keep_running", false)):
+			EditorInterface.stop_playing_scene()
+			await get_tree().create_timer(0.8).timeout
+			if run != _run_id:
+				return
+
 	if result.is_empty():
 		result = Tools.execute(tool_name, args)
 
@@ -174,6 +247,12 @@ func _is_pre_approved(tool_name: String) -> bool:
 
 
 func _on_failed(error: String) -> void:
+	if _compacting:
+		error = "Could not compact the conversation: " + error
+		# Put back what was set aside, so nothing is lost.
+		_messages.append_array(_kept_after_compaction)
+		_end_compaction_state()
+		compaction_finished.emit(false)
 	_repair_history()
 	_busy = false
 	failed.emit(error)
@@ -193,6 +272,109 @@ func _repair_history() -> void:
 	for call in pending:
 		if not answered.has(call["id"]):
 			_messages.append({"role": "tool", "tool_call_id": call["id"], "content": "Cancelled by the user before it ran."})
+
+
+# --- Compaction -------------------------------------------------------------
+
+## Replaces the history with a summary written by the model. A user message
+## still waiting for its answer is set aside and put back after the summary.
+func _start_compaction() -> void:
+	var config := _config()
+	_kept_after_compaction = []
+	_resume_after_compaction = false
+	if not _messages.is_empty():
+		var last: Dictionary = _messages[-1]
+		if last["role"] == "user":
+			_kept_after_compaction = [_messages.pop_back()]
+		elif last["role"] == "tool":
+			_resume_after_compaction = true
+	_compacting = true
+	compaction_started.emit()
+	var model := str(config["model"])
+	var payload := {
+		"model": model,
+		"messages": [
+			{"role": "system", "content": COMPACT_PROMPT},
+			{"role": "user", "content": "Here is the session so far:\n\n" + _transcript()},
+		],
+		"stream": true,
+		"stream_options": {"include_usage": true},
+		"reasoning_effort": Settings.effective_effort(model, "low"),
+	}
+	_client.start(str(config["base_url"]), str(config["api_key"]), payload)
+
+
+func _finish_compaction(summary: String) -> void:
+	if summary.is_empty():
+		_on_failed("the model returned an empty summary.")
+		return
+	var resume := _resume_after_compaction
+	var kept := _kept_after_compaction
+	var manual := _manual_compaction
+	_end_compaction_state()
+
+	var text := SUMMARY_HEADER + summary
+	if resume:
+		text += "\n\nYou were in the middle of the task when the history was compacted. Continue from where you left off."
+	_messages = [{"role": "user", "content": text}]
+	if not resume:
+		_messages.append({"role": "assistant", "content": "Understood. I have the context and will continue from here."})
+	_messages.append_array(kept)
+	_context_tokens = _estimate_tokens()
+	compaction_finished.emit(true)
+
+	if manual:
+		_busy = false
+		turn_finished.emit()
+	else:
+		_request()
+
+
+func _end_compaction_state() -> void:
+	_compacting = false
+	_manual_compaction = false
+	_kept_after_compaction = []
+	_resume_after_compaction = false
+
+
+## The history as plain text for the summarizer, with long tool output cut.
+func _transcript() -> String:
+	var parts: Array[String] = []
+	for message in _messages:
+		var content := str(message.get("content", "")).strip_edges()
+		match message["role"]:
+			"user":
+				parts.append("USER:\n" + content)
+			"assistant":
+				if not content.is_empty():
+					parts.append("MAXWELL:\n" + content)
+				if typeof(message.get("tool_calls")) == TYPE_ARRAY:
+					for call in message["tool_calls"]:
+						var fn: Dictionary = call.get("function", {})
+						parts.append("MAXWELL CALLED TOOL %s: %s" % [fn.get("name", "?"), _clip(str(fn.get("arguments", "")), 1500)])
+			"tool":
+				parts.append("TOOL RESULT:\n" + _clip(content, 2000))
+	var text := "\n\n".join(parts)
+	# Far beyond any budget: keep the most recent part.
+	if text.length() > 1500000:
+		text = "(the oldest part of the session was dropped)\n\n" + text.right(1500000)
+	return text
+
+
+static func _clip(text: String, limit: int) -> String:
+	if text.length() <= limit:
+		return text
+	return text.left(limit) + " … (%d more characters)" % (text.length() - limit)
+
+
+## Rough size of the history, for when the API has not reported one yet.
+func _estimate_tokens() -> int:
+	var chars := 0
+	for message in _messages:
+		chars += str(message.get("content", "")).length() + str(message.get("reasoning_content", "")).length()
+		if typeof(message.get("tool_calls")) == TYPE_ARRAY:
+			chars += JSON.stringify(message["tool_calls"]).length()
+	return chars / 3
 
 
 func _system_prompt() -> String:
@@ -226,7 +408,8 @@ func _system_prompt() -> String:
 		"- Prefer edit_file for changes to existing files; use write_file for new files or full rewrites.",
 		"- Edit scenes with the scene tools (add_node, set_node_property, attach_script) rather than by rewriting .tscn files as text, and call save_scene when you are done with a scene.",
 		"- After writing a script you are told whether it parses. If it does not, fix it before moving on.",
-		"- You cannot see the running game or the Output panel. When something needs testing, say what to try and ask the user what they saw.",
+		"- Build scenes properly: physics bodies need a collision shape (CollisionShape2D/3D with a shape made by set_node_resource), reusable objects are their own scene added with instantiate_scene, and input goes through actions made with add_input_action.",
+		"- To test, call run_scene and then get_game_output: it lets the game run a few seconds, stops it and returns what it printed and any errors with their script and line. You cannot see the game window or press keys in it, so ask the user about anything visual or interactive.",
 		"- Actions that change the project may need the user's approval. If one is rejected, do not retry it; ask what they want instead.",
 		"- Do the task that was asked, then stop and summarize briefly what you changed. Reply in the user's language. Use Markdown; put code in fenced blocks.",
 	])
