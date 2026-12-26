@@ -1252,12 +1252,17 @@ func _diff_for(tool_name: String, args: Dictionary) -> String:
 
 
 ## A read-only block of colored code, in the editor's code font.
-func _make_code_label(bbcode: String) -> RichTextLabel:
+func _make_code_label(bbcode: String) -> Control:
 	var label := _make_rich_label()
 	label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	label.add_theme_font_size_override("mono_font_size", int(12 * _scale))
 	label.text = bbcode
-	return label
+	# Code is not wrapped. It scrolls sideways in a box of its own: otherwise
+	# one long line would make the whole chat wider than the dock.
+	var box := ScrollContainer.new()
+	box.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	box.add_child(label)
+	return box
 
 
 func _on_approval_requested(call_id: String, tool_name: String, args: Dictionary) -> void:

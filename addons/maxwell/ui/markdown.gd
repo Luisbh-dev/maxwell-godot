@@ -50,7 +50,7 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 		var heading := _heading.search(line)
 		if heading:
 			var size := 20 - 2 * mini(heading.get_string(1).length(), 3)
-			out.append("[font_size=%d][b]%s[/b][/font_size]" % [size + 2, _inline(heading.get_string(2), color)])
+			out.append("[font_size=%d][b]%s[/b][/font_size]" % [_scaled(size + 2), _inline(heading.get_string(2), color)])
 			continue
 		var bullet := _bullet.search(line)
 		if bullet:
@@ -66,6 +66,11 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 	return "\n".join(out)
 
 
+## A font size in real pixels: the editor may be scaled for a dense screen.
+static func _scaled(size: int) -> int:
+	return roundi(size * EditorInterface.get_editor_scale()) if Engine.is_editor_hint() else size
+
+
 static func _code_block(language: String, code: Array[String], color: String, code_blocks: Variant) -> String:
 	var text := "\n".join(code)
 	var body := CodeView.highlight(text) if CodeView.looks_like_gdscript(language, text) else CodeView.escape(text)
@@ -74,7 +79,7 @@ static func _code_block(language: String, code: Array[String], color: String, co
 		var index: int = code_blocks.size()
 		code_blocks.append(text)
 		var label := language.strip_edges() if not language.strip_edges().is_empty() else "code"
-		header = "[font_size=11][color=#ffffff80]%s   [/color][color=#%s][url=copy:%d]Copy[/url]   [url=insert:%d]Insert at cursor[/url][/color][/font_size]\n" % [CodeView.escape(label), color, index, index]
+		header = "[font_size=%d][color=#ffffff80]%s   [/color][color=#%s][url=copy:%d]Copy[/url]   [url=insert:%d]Insert at cursor[/url][/color][/font_size]\n" % [_scaled(11), CodeView.escape(label), color, index, index]
 	# A one-cell table, so the background is a solid block and not a strip
 	# behind each line.
 	return "%s[table=1][cell expand=1 bg=#00000050 padding=8,6,8,6][code]%s[/code][/cell][/table]" % [header, body]

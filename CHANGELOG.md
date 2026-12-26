@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A long line in a file change no longer makes the whole chat wider than the
+  dock, which cut off the text on the right. Code scrolls sideways instead.
+- Headings and the Copy and Insert links have the right size when the editor is
+  scaled for a high-resolution screen.
+
 ## 0.6.0
 
 ### New

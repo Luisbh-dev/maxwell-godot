@@ -686,6 +686,14 @@ func _shoot_errors(base_url: String, out_dir: String) -> void:
 	await agent.turn_finished
 	_check(dock.get("_attachments").is_empty() and typeof(agent.get_history()[0]["content"]) == TYPE_ARRAY, "the picture was not sent")
 
+	# A long line of code must not make the chat wider than the dock.
+	dock.call("_start_blank_chat")
+	dock.call("_on_tool_started", "w1", "write_file", {"path": TEST_DIR + "/wide.gd", "content": "var wide := \"%s\"\n" % "x".repeat(400)})
+	dock.get("_tool_rows")["w1"]["details"].visible = true
+	await _settle()
+	_check(dock.get("_log").size.x <= dock.get("_scroll").size.x + 1.0, "a long line made the chat %d wide in a dock of %d" % [dock.get("_log").size.x, dock.get("_scroll").size.x])
+	await _save_shot(dock, out_dir.path_join("wide.png"))
+
 	# What the approval of a deletion looks like.
 	dock.call("_start_blank_chat")
 	dock.call("_add_user_message", "Get rid of the old turret script.")
