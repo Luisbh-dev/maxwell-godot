@@ -80,11 +80,11 @@ The store asks for 16:9 pictures of at least 1280x720 and at most 600 KB, upload
 
 | Field | Value |
 | --- | --- |
-| Version name | 0.6.0 |
-| File | `maxwell-0.6.0.zip` |
+| Version name | 0.6.1 |
+| File | `maxwell-0.6.1.zip` |
 | Minimum Godot version | 4.7 |
 | Maximum Godot version | leave empty |
-| Changelog | the 0.6.0 section of `CHANGELOG.md` |
+| Changelog | the 0.6.1 section of `CHANGELOG.md` |
 
 ## Settings
 
@@ -105,4 +105,4 @@ The store requires this to be declared, in at most 256 characters:
 
 - [ ] Settings: paste the new description.
 - [ ] Media: replace the screenshots.
-- [ ] Versions: upload `maxwell-0.6.0.zip` with its changelog, minimum Godot 4.7, stable.
+- [ ] Versions: upload `maxwell-0.6.1.zip` with its changelog, minimum Godot 4.7, stable.
