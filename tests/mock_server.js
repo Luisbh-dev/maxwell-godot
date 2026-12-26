@@ -6,7 +6,32 @@ const http = require("http");
 const port = Number(process.argv[2] || 8765);
 let step = 0;
 let failNext = 0;
-const stats = { images: 0, editorState: false, retried: 0 };
+const stats = { images: 0, editorState: false, retried: 0, subModel: "", subCouldDelegate: false, mainCouldDelegate: false };
+
+// A turn that delegates: the main agent calls run_subagent, the sub-agent
+// writes a file and reports, and the main agent finishes.
+function delegationScript(body, system) {
+  const messages = body.messages;
+  const last = messages[messages.length - 1];
+  const canDelegate = body.tools.some((t) => t.function.name === "run_subagent");
+  if (system.includes("You are a sub-agent")) {
+    stats.subModel = body.model;
+    stats.subCouldDelegate = canDelegate;
+    if (last.role === "user") {
+      return { reasoning: "Doing the delegated work.", calls: [
+        call(0, "call_s1", "get_project_info", {}),
+        call(1, "call_s2", "write_file", { path: "res://_selftest/sub.gd", content: "extends Node\n" }),
+      ] };
+    }
+    return { content: "SUB REPORT: created res://_selftest/sub.gd." };
+  }
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  const text = lastUser ? (typeof lastUser.content === "string" ? lastUser.content : JSON.stringify(lastUser.content)) : "";
+  if (!text.includes("DELEGATE")) return null;
+  stats.mainCouldDelegate = canDelegate;
+  if (last.role === "tool") return { content: "Main done." };
+  return { reasoning: "This is a job for a sub-agent.", calls: [call(0, "call_d1", "run_subagent", { task: "Create res://_selftest/sub.gd with an empty Node script and report." })] };
+}
 
 const PLAYER_SCRIPT = 'extends Sprite2D\n\n@export var speed: float = 200.0\n\n\nfunc _process(delta: float) -> void:\n\tposition.x += speed * delta\n';
 
@@ -198,9 +223,10 @@ http
         res.writeHead(400, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: { message: "mock validation failed: " + problems.join("; ") } }));
       }
-      const script = STEPS[Math.min(step, STEPS.length - 1)];
-      console.log(`step ${step}: model=${body.model} effort=${body.reasoning_effort} messages=${body.messages.length}`);
-      step += 1;
+      const delegated = delegationScript(body, system);
+      const script = delegated || STEPS[Math.min(step, STEPS.length - 1)];
+      console.log(`step ${step}: model=${body.model} effort=${body.reasoning_effort} messages=${body.messages.length}${delegated ? " (delegation)" : ""}`);
+      if (!delegated) step += 1;
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       writeChopped(res, buildStream(script), () => res.end());
     });

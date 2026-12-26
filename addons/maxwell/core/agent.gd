@@ -10,6 +10,8 @@ signal content_delta(text: String)
 signal message_finished(message: Dictionary)
 signal tool_started(call_id: String, tool_name: String, args: Dictionary)
 signal tool_finished(call_id: String, tool_name: String, result: String)
+## A tool took a picture for the model; emitted before tool_finished.
+signal image_captured(call_id: String, jpeg: PackedByteArray)
 ## Emitted for a tool that changes something; answer with resolve_approval().
 signal approval_requested(call_id: String, tool_name: String, args: Dictionary)
 signal usage_updated(usage: Dictionary)
@@ -54,6 +56,12 @@ var config_override := {}
 ## stands for every tool.
 var session_allowed := {}
 const ALLOW_ALL := "*"
+## True for an agent started by another agent's run_subagent call. Its tool
+## calls are reported through the parent, with ids of the form
+## "<parent call id>/<its call id>".
+var is_subagent := false
+const SUB_SEPARATOR := "/"
+const MAX_SUBAGENT_REPORT := 20000
 
 var _client: Node
 var _messages: Array = []
@@ -72,6 +80,9 @@ var _pending_images: Array = []
 ## Things that happened outside the chat that the model should hear about
 ## with the next message (for example, the user reverting its changes).
 var _pending_notes: PackedStringArray = []
+## The sub-agent working right now, if any.
+var _sub: Node
+var _last_error := ""
 
 
 func _ready() -> void:
@@ -145,7 +156,8 @@ func compact() -> void:
 	_start_compaction()
 
 
-func send(text: String) -> void:
+## Sends a user message, with any pictures (JPEG data) attached to it.
+func send(text: String, images: Array = []) -> void:
 	if _busy:
 		return
 	var content := text
@@ -155,13 +167,27 @@ func send(text: String) -> void:
 	# What the editor looks like right now travels with the message instead
 	# of in the system prompt, so the system prompt never changes and the
 	# API can keep the whole conversation in its prompt cache.
-	_messages.append({"role": "user", "content": content + EDITOR_STATE_OPEN + _editor_state() + EDITOR_STATE_CLOSE})
-	Tools.begin_checkpoint()
+	content += EDITOR_STATE_OPEN + _editor_state() + EDITOR_STATE_CLOSE
+	if images.is_empty():
+		_messages.append({"role": "user", "content": content})
+	else:
+		var parts: Array = [{"type": "text", "text": content}]
+		for jpeg: PackedByteArray in images:
+			parts.append(_image_part(jpeg))
+		_messages.append({"role": "user", "content": parts})
+	if not is_subagent:
+		# A sub-agent's changes belong to the turn of the agent that started it.
+		Tools.begin_checkpoint()
+	_last_error = ""
 	_busy = true
 	_steps = 0
 	_retries = 0
 	_run_id += 1
 	_request()
+
+
+static func _image_part(jpeg: PackedByteArray) -> Dictionary:
+	return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + Marshalls.raw_to_base64(jpeg)}}
 
 
 ## Tells the model about something with the next message the user sends.
@@ -196,6 +222,8 @@ func stop() -> void:
 	if not _busy:
 		return
 	_run_id += 1
+	if is_instance_valid(_sub):
+		_sub.stop()
 	_client.cancel()
 	_http.cancel_request()
 	_pending_images = []
@@ -209,6 +237,9 @@ func stop() -> void:
 
 
 func resolve_approval(approved: bool) -> void:
+	if is_instance_valid(_sub) and _sub.is_busy():
+		_sub.resolve_approval(approved)
+		return
 	_approval_decided.emit(approved)
 
 
@@ -229,7 +260,7 @@ func _request() -> void:
 	var payload := {
 		"model": model,
 		"messages": [{"role": "system", "content": _system_prompt(config)}] + _messages,
-		"tools": Tools.definitions(_is_ask_mode(), bool(config.get("web_search", true))),
+		"tools": Tools.definitions(_is_ask_mode(), bool(config.get("web_search", true)), bool(config.get("subagents", true)) and not is_subagent),
 		"stream": true,
 		"stream_options": {"include_usage": true},
 	}
@@ -282,7 +313,7 @@ func _on_completed(message: Dictionary, usage: Dictionary, finish_reason: String
 	if not _pending_images.is_empty():
 		var parts: Array = [{"type": "text", "text": "[Screenshot%s taken by capture_view, in the order requested.]" % ("s" if _pending_images.size() > 1 else "")}]
 		for jpeg in _pending_images:
-			parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + Marshalls.raw_to_base64(jpeg)}})
+			parts.append(_image_part(jpeg))
 		_messages.append({"role": "user", "content": parts})
 		_pending_images = []
 
@@ -337,8 +368,13 @@ func _run_tool(call: Dictionary, run: int) -> void:
 				return
 
 	if result.is_empty() and tool_name in Tools.ASYNC:
-		if tool_name == "capture_view":
+		if tool_name == "run_subagent":
+			result = await _run_subagent(call_id, args)
+		elif tool_name == "capture_view":
+			var images_before := _pending_images.size()
 			result = await _capture_view(args)
+			if run == _run_id and _pending_images.size() > images_before:
+				image_captured.emit(call_id, _pending_images[-1])
 		else:
 			result = await _web_search(args)
 		if run != _run_id:
@@ -349,6 +385,59 @@ func _run_tool(call: Dictionary, run: int) -> void:
 
 	_messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 	tool_finished.emit(call_id, tool_name, result)
+
+
+## Runs a task in a fresh agent with its own context and returns its report.
+## Everything it does is shown through this agent's signals.
+func _run_subagent(call_id: String, args: Dictionary) -> String:
+	var task := str(args.get("task", "")).strip_edges()
+	if task.is_empty():
+		return "Error: the task is empty."
+	if is_subagent:
+		return "Error: a sub-agent cannot start sub-agents."
+	if not bool(_config().get("subagents", true)):
+		return "Error: sub-agents are turned off in the Maxwell settings. Do the work yourself."
+	var config := _config().duplicate()
+	var model := str(config.get("subagent_model", "")).strip_edges()
+	if not model.is_empty():
+		config["model"] = model
+	config["subagents"] = false
+	if bool(args.get("read_only", false)):
+		config["mode"] = "ask"
+
+	var sub: Node = (get_script() as Script).new()
+	sub.is_subagent = true
+	sub.config_override = config
+	# Shared, so "always allow" given to either of them holds for both.
+	sub.session_allowed = session_allowed
+	add_child(sub)
+	_sub = sub
+	var prefix := call_id + SUB_SEPARATOR
+	sub.tool_started.connect(func(id: String, tool: String, tool_args: Dictionary) -> void: tool_started.emit(prefix + id, tool, tool_args))
+	sub.tool_finished.connect(func(id: String, tool: String, tool_result: String) -> void: tool_finished.emit(prefix + id, tool, tool_result))
+	sub.image_captured.connect(func(id: String, jpeg: PackedByteArray) -> void: image_captured.emit(prefix + id, jpeg))
+	sub.approval_requested.connect(func(id: String, tool: String, tool_args: Dictionary) -> void: approval_requested.emit(prefix + id, tool, tool_args))
+	sub.activity_changed.connect(func(text: String) -> void:
+		if not text.is_empty():
+			activity_changed.emit("Sub-agent: " + text))
+
+	sub.send(task)
+	await sub.turn_finished
+	var report := ""
+	for message in sub.get_history():
+		if message.get("role") == "assistant" and not text_of(message.get("content")).strip_edges().is_empty():
+			report = text_of(message.get("content")).strip_edges()
+	var error: String = sub._last_error
+	var steps: int = sub._steps
+	_sub = null
+	sub.queue_free()
+	if report.length() > MAX_SUBAGENT_REPORT:
+		report = report.left(MAX_SUBAGENT_REPORT) + "\n… (report truncated)"
+	if not error.is_empty():
+		return "Error: the sub-agent stopped before finishing: %s%s" % [error, ("\nWhat it had reported so far:\n" + report) if not report.is_empty() else ""]
+	if report.is_empty():
+		return "Error: the sub-agent finished without a report."
+	return "Sub-agent report (%s, %d step%s):\n%s" % [config["model"], steps, "" if steps == 1 else "s", report]
 
 
 func _is_pre_approved(tool_name: String) -> bool:
@@ -508,6 +597,7 @@ func _on_failed(error: String) -> void:
 		compaction_finished.emit(false)
 	_repair_history()
 	_busy = false
+	_last_error = error
 	activity_changed.emit("")
 	failed.emit(error)
 	turn_finished.emit()
@@ -651,6 +741,7 @@ func _system_prompt(config: Dictionary) -> String:
 		"- Look before you change: read the relevant files or the scene tree first instead of assuming what they contain.",
 		"- When you are not certain a class, method, property or signal exists in this Godot version, check it with get_class_info rather than guessing.",
 		"- Prefer edit_file for changes to existing files; use write_file for new files or full rewrites.",
+		"- To rename or move a file use move_file, which also updates everything that refers to it. Delete with delete_file. Remove temporary files and scenes you made for a test when you are done with them.",
 		"- Edit scenes with the scene tools (add_node, set_node_property, attach_script) rather than by rewriting .tscn files as text, and call save_scene when you are done with a scene.",
 		"- After writing a script you are told whether it parses, with the errors and their lines. Fix them before moving on.",
 		"- Build scenes properly: physics bodies need a collision shape (CollisionShape2D/3D with a shape made by set_node_resource), reusable objects are their own scene added with instantiate_scene, and input goes through actions made with add_input_action.",
@@ -659,6 +750,15 @@ func _system_prompt(config: Dictionary) -> String:
 		"- Actions that change the project may need the user's approval. If one is rejected, do not retry it; ask what they want instead.",
 		"- Do the task that was asked, then stop and summarize briefly what you changed. Reply in the user's language. Use Markdown; put code in fenced blocks.",
 	]
+	if is_subagent:
+		lines.append_array([
+			"",
+			"You are a sub-agent: the main Maxwell agent gave you the task in the user message, and your final message goes back to it, not to the user. There is nobody to ask questions, so make reasonable choices and say which ones you made. Finish with a report: what you found or did, every file and scene you created or changed (res:// paths), and anything left undone or uncertain. Be specific and brief.",
+		])
+	elif bool(config.get("subagents", true)):
+		lines.append_array([
+			"- A long, self-contained piece of work can go to a sub-agent with run_subagent, which keeps its details out of this conversation. Check what it reports before relying on it.",
+		])
 	if str(config.get("mode", "agent")) == "ask":
 		lines.append_array([
 			"",

@@ -38,6 +38,8 @@ const DEFAULTS := {
 	"max_output_tokens": 0,
 	"mode": "agent",
 	"web_search": true,
+	"subagents": true,
+	"subagent_model": "DeepSeek-Flash",
 }
 
 
@@ -73,6 +75,8 @@ static func get_config() -> Dictionary:
 		"max_output_tokens": int(get_value("max_output_tokens")),
 		"mode": str(get_value("mode")),
 		"web_search": bool(get_value("web_search")),
+		"subagents": bool(get_value("subagents")),
+		"subagent_model": str(get_value("subagent_model")),
 	}
 
 

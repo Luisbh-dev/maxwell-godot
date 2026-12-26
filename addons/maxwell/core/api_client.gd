@@ -22,6 +22,8 @@ var streamed_anything := false
 enum State { IDLE, CONNECTING, REQUESTING, READING }
 
 const IDLE_TIMEOUT_SEC := 120.0
+## On Windows the engine takes 30 seconds to notice that nobody answers.
+const CONNECT_TIMEOUT_SEC := 10.0
 
 var _http: HTTPClient
 var _state: State = State.IDLE
@@ -116,6 +118,8 @@ func _process(_delta: float) -> void:
 				_touch()
 			elif status != HTTPClient.STATUS_RESOLVING and status != HTTPClient.STATUS_CONNECTING:
 				_fail(_status_error(status))
+			elif Time.get_ticks_msec() / 1000.0 - _last_activity > CONNECT_TIMEOUT_SEC:
+				_fail(_status_error(HTTPClient.STATUS_CANT_CONNECT))
 		State.REQUESTING:
 			if status == HTTPClient.STATUS_BODY or status == HTTPClient.STATUS_CONNECTED:
 				_response_code = _http.get_response_code()

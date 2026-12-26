@@ -2,8 +2,8 @@
 
 An AI agent docked in the Godot editor. Ask for something in plain language and
 Maxwell does the work in your project: it reads and edits scripts, builds and
-changes scenes, checks the class reference of your exact engine version, and
-runs the game for you to try.
+changes scenes, checks the class reference of your exact engine version, runs
+the game and fixes what it finds.
 
 It runs on **MiniMax M4** and **DeepSeek V4.1 Flash** through a single MiniMax
 API key. Both a pay-as-you-go key and an **M Plan** subscription key work, and
@@ -33,6 +33,15 @@ dependencies and adds nothing to your exported game.
   sizes and colors instead of assuming.
 - **Web search**: with an M Plan key it can search the web when the class
   reference is not enough, for example for an error message or a how-to.
+- **Sub-agents**: a long, self-contained task can be handed to a sub-agent
+  with a context of its own, on DeepSeek V4.1 Flash by default (you can pick
+  the model or turn them off in the settings). It reports back when done.
+- **Pictures**: attach a sketch or a screenshot to your message, paste it with
+  Ctrl+V or drag it from the FileSystem dock.
+- **Fix this error**: when a game you run hits an error, a button sends it to
+  Maxwell with its script, line and call stack.
+- **Moving and deleting files**: references are updated when a file moves, and
+  deleted files go to the system trash.
 - **Editor awareness**: it knows which scene and script you have open, which
   nodes are selected, where your cursor is and what code you have selected, so
   "fix this" works.
@@ -60,7 +69,7 @@ content or the diff, and waits for **Allow** or **Reject**. You can allow one
 tool, or every action, for the rest of the chat, or turn approvals off in the
 settings.
 
-After a turn that changed files, a **Revert file changes** button puts them
+After a turn that changed files, a **Revert these changes** button puts them
 back exactly as they were. Scene edits are undone with Ctrl+Z.
 
 Switch the picker next to the Send button from **Agent** to **Ask** for a
@@ -69,6 +78,9 @@ is not given any tool that changes something.
 
 Maxwell only touches files inside `res://`, and cannot modify its own addon
 folder or `.godot/`.
+
+Files you have open with unsaved changes are never written over: Maxwell asks
+for them to be saved first.
 
 Reading the game's output relies on Godot's file logging, which is on by
 default on desktop. To read the log Maxwell stops the game it started, because
@@ -120,10 +132,10 @@ should never touch. It is read at the start of every request.
 ## Privacy
 
 To do its job Maxwell sends the conversation, the contents of the files and
-scenes it reads, the pictures it takes and its web search queries to the
-MiniMax API endpoint you configured. Web search can be turned off in the
-settings. Nothing is
-sent anywhere else, and nothing is sent until you send a message.
+scenes it reads, the pictures it takes or you attach and its web search
+queries to the MiniMax API endpoint you configured. Web search can be turned
+off in the settings. Nothing is sent anywhere else, and nothing is sent until
+you send a message.
 
 ## Development
 
@@ -137,6 +149,9 @@ of these environment variables is set when the editor starts:
 # End-to-end test against a scripted mock of the API (no key, no cost).
 node tests/mock_server.js 8765 &
 MAXWELL_SELFTEST=http://127.0.0.1:8765/v1 godot --headless --editor --path .
+
+# Files, the script editor, game errors and saved pictures. Needs no server.
+MAXWELL_FILES=1 godot --headless --editor --path .
 
 # One real task against the live API. Uses a little quota.
 MINIMAX_API_KEY=... MAXWELL_LIVE=MiniMax-M4 godot --headless --editor --path .

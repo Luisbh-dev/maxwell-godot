@@ -21,16 +21,24 @@ const MUTATING := [
 	"set_node_property", "attach_script", "save_scene", "run_scene",
 	"instantiate_scene", "set_node_resource", "connect_signal", "rename_node",
 	"move_node", "add_input_action", "set_main_scene", "add_autoload",
+	"delete_file", "move_file",
 ]
+
+## Files Godot keeps next to a project file. They travel with it.
+const SIDECARS := [".uid", ".import"]
 
 
 ## Tools that need to wait for something (a frame to be drawn, a network
 ## reply), so the agent runs them itself instead of calling execute().
-const ASYNC := ["capture_view", "web_search"]
+const ASYNC := ["capture_view", "web_search", "run_subagent"]
 
 ## Original content of every file changed since the last checkpoint, keyed by
 ## path. null means the file did not exist. Lets the user revert a turn.
 static var _backups := {}
+## Project settings changed by moving a file, with their previous values.
+static var _setting_backups := {}
+## Files moved since the checkpoint, as [old path, new path].
+static var _moves: Array = []
 
 
 static func is_mutating(tool_name: String) -> bool:
@@ -40,35 +48,69 @@ static func is_mutating(tool_name: String) -> bool:
 ## Starts tracking file changes afresh. Called at the start of each turn.
 static func begin_checkpoint() -> void:
 	_backups = {}
+	_setting_backups = {}
+	_moves = []
 
 
+## The files changed since the checkpoint. Sidecar files are left out: they
+## only follow the file they belong to.
 static func checkpoint_files() -> PackedStringArray:
-	return PackedStringArray(_backups.keys())
+	var files := PackedStringArray()
+	for path: String in _backups:
+		if not _is_sidecar(path):
+			files.append(path)
+	if not _setting_backups.is_empty() and not "res://project.godot" in files:
+		files.append("res://project.godot")
+	return files
 
 
 ## Puts every file changed since the checkpoint back the way it was.
 ## Returns the paths it restored or deleted.
 static func revert_checkpoint() -> PackedStringArray:
 	var reverted := PackedStringArray()
-	for path in _backups:
+	for path: String in _backups:
 		var original: Variant = _backups[path]
 		if original == null:
 			if FileAccess.file_exists(path):
+				_close_scene_tab(path)
 				DirAccess.remove_absolute(path)
+				EditorInterface.get_file_system_dock().file_removed.emit(path)
 				if FileAccess.file_exists(path + ".uid"):
 					DirAccess.remove_absolute(path + ".uid")
 		else:
+			# Its folder may have been deleted along with it.
+			DirAccess.make_dir_recursive_absolute(path.get_base_dir())
 			var file := FileAccess.open(path, FileAccess.WRITE)
 			if file == null:
 				continue
 			file.store_buffer(original)
 			file.close()
-		reverted.append(path)
-	_backups = {}
+		if not _is_sidecar(path):
+			reverted.append(path)
+	for setting: String in _setting_backups:
+		ProjectSettings.set_setting(setting, _setting_backups[setting])
+	if not _setting_backups.is_empty():
+		ProjectSettings.save()
+		if not "res://project.godot" in reverted:
+			reverted.append("res://project.godot")
+	var moves := _moves
+	moves.reverse()
+	for move: Array in moves:
+		_relocate_in_editor(move[1], move[0])
+	_sync_editor(reverted)
+	begin_checkpoint()
+	_rescan()
+	return reverted
+
+
+static func _is_sidecar(path: String) -> bool:
+	return ("." + path.get_extension().to_lower()) in SIDECARS
+
+
+static func _rescan() -> void:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs and not fs.is_scanning():
 		fs.scan()
-	return reverted
 
 
 static func _remember(path: String) -> void:
@@ -79,13 +121,15 @@ static func _remember(path: String) -> void:
 
 ## The tool list sent to the model. `read_only` leaves out everything that
 ## changes the project (Ask mode).
-static func definitions(read_only: bool = false, web_search: bool = true) -> Array:
+static func definitions(read_only: bool = false, web_search: bool = true, subagents: bool = true) -> Array:
 	var out: Array = []
 	for definition in _all_definitions():
 		var tool_name: String = definition["function"]["name"]
 		if read_only and is_mutating(tool_name):
 			continue
 		if tool_name == "web_search" and not web_search:
+			continue
+		if tool_name == "run_subagent" and not subagents:
 			continue
 		out.append(definition)
 	return out
@@ -105,13 +149,20 @@ static func _all_definitions() -> Array:
 		}, ["path"]),
 		_def("search_files", "Search the project's text files for a string (case-insensitive). Returns matching lines with file and line number.", {
 			"query": _p("string", "Text to look for."),
-			"path": _p("string", "Directory to search in. Defaults to res://."),
+			"path": _p("string", "Directory or single file to search in. Defaults to res://."),
 			"extension": _p("string", "Only search files with this extension, e.g. gd."),
 		}, ["query"]),
 		_def("write_file", "Create a text file or replace its whole content. Missing folders are created. Use edit_file for small changes to an existing file.", {
 			"path": _p("string", "File path starting with res://."),
 			"content": _p("string", "The complete new content of the file."),
 		}, ["path", "content"]),
+		_def("delete_file", "Delete one file of the project, of any type, or an empty folder. Files go to the system trash. You are told what still refers to the file. Also use it to clean up temporary files you made for a test.", {
+			"path": _p("string", "File path starting with res://."),
+		}, ["path"]),
+		_def("move_file", "Move or rename one file of the project, of any type. Everything that refers to it by its res:// path (scenes, resources, scripts, project settings) is updated. Always use this instead of writing a copy and deleting the original.", {
+			"path": _p("string", "Current path, starting with res://."),
+			"new_path": _p("string", "New path, starting with res://, with the same extension. Missing folders are created."),
+		}, ["path", "new_path"]),
 		_def("edit_file", "Replace an exact piece of text in an existing file. old_text must match the file exactly, including indentation, and must be unique unless replace_all is true.", {
 			"path": _p("string", "File path starting with res://."),
 			"old_text": _p("string", "The exact text to replace."),
@@ -194,6 +245,10 @@ static func _all_definitions() -> Array:
 		_def("web_search", "Search the web. Use it for things you are not sure about and cannot check with get_class_info: how to do something in this Godot version, an error message, a plugin or library's documentation. Returns titles, links and short excerpts.", {
 			"query": _p("string", "What to search for. Include 'Godot 4' and be specific."),
 		}, ["query"]),
+		_def("run_subagent", "Hand a self-contained piece of work to a sub-agent: another agent with the same tools and a fresh, empty context, usually a faster model. Use it for work that takes many steps or a lot of reading and whose details you do not need afterwards: surveying how part of the project works, building an independent scene or script, a mechanical change across many files. It knows nothing of this conversation and cannot see pictures the user attached, so the task must give it everything: the goal, the res:// paths and node names involved, constraints, and what to report back. You get only its final report. Sub-agents run one at a time and cannot ask the user questions. Do small or delicate things yourself.", {
+			"task": _p("string", "The complete brief for the sub-agent."),
+			"read_only": _p("boolean", "True to give it only tools that read, for research and review. Defaults to false."),
+		}, ["task"]),
 		_def("add_input_action", "Add an input action to the project's Input Map, or replace its bindings if it exists.", {
 			"action": _p("string", "Action name, e.g. move_left or jump."),
 			"keys": {"type": "array", "items": {"type": "string"}, "description": "Keyboard keys by name, e.g. [\"A\", \"Left\"] or [\"Space\"]."},
@@ -218,6 +273,8 @@ static func execute(tool_name: String, args: Dictionary) -> String:
 		"search_files": result = _search_files(args)
 		"write_file": result = _write_file(args)
 		"edit_file": result = _edit_file(args)
+		"delete_file": result = _delete_file(args)
+		"move_file": result = _move_file(args)
 		"get_class_info": result = _get_class_info(args)
 		"get_scene_tree": result = _get_scene_tree()
 		"get_node_properties": result = _get_node_properties(args)
@@ -239,7 +296,7 @@ static func execute(tool_name: String, args: Dictionary) -> String:
 		"add_input_action": result = _add_input_action(args)
 		"set_main_scene": result = _set_main_scene(args)
 		"add_autoload": result = _add_autoload(args)
-		"capture_view", "web_search": result = "Error: this tool is not available here."
+		"capture_view", "web_search", "run_subagent": result = "Error: this tool is not available here."
 		_: result = "Error: unknown tool '%s'." % tool_name
 	if result.length() > MAX_RESULT_CHARS:
 		result = result.substr(0, MAX_RESULT_CHARS) + "\n… (output truncated)"
@@ -249,12 +306,17 @@ static func execute(tool_name: String, args: Dictionary) -> String:
 ## One-line description of a call for the chat UI.
 static func summarize(tool_name: String, args: Dictionary) -> String:
 	match tool_name:
+		"run_subagent":
+			var task := str(args.get("task", "")).strip_edges().replace("\n", " ")
+			return "sub-agent  %s" % (task if task.length() <= 90 else task.left(90) + "…")
 		"instantiate_scene":
 			return "instantiate_scene  %s under %s" % [args.get("scene_path", "?"), args.get("parent_path", ".")]
 		"set_node_resource":
 			return "set_node_resource  %s.%s = new %s" % [args.get("node_path", "."), args.get("property", "?"), args.get("resource_type", "?")]
 		"connect_signal":
 			return "connect_signal  %s.%s -> %s.%s()" % [args.get("source_path", "?"), args.get("signal", "?"), args.get("target_path", "?"), args.get("method", "?")]
+		"move_file":
+			return "move_file  %s -> %s" % [args.get("path", "?"), args.get("new_path", "?")]
 		"rename_node":
 			return "rename_node  %s -> %s" % [args.get("node_path", "?"), args.get("new_name", "?")]
 		"move_node":
@@ -309,8 +371,9 @@ static func _clean_path(raw: Variant) -> String:
 
 
 static func _write_blocked(path: String) -> String:
-	for dir in PROTECTED_DIRS:
-		if (path + "/").begins_with(dir):
+	for dir: String in PROTECTED_DIRS:
+		# Compared in lower case: Windows and macOS ignore case in paths.
+		if (path + "/").to_lower().begins_with(dir):
 			return "Error: %s is protected and cannot be modified." % dir
 	return ""
 
@@ -408,11 +471,14 @@ static func _search_files(args: Dictionary) -> String:
 	if query.is_empty():
 		return "Error: query is empty."
 	var path := _clean_path(args.get("path", "res://"))
-	if path.is_empty() or not DirAccess.dir_exists_absolute(path):
-		return "Error: directory not found."
-	var extension := str(args.get("extension", "")).trim_prefix(".").to_lower()
 	var files: Array[String] = []
-	_walk(path, true, files, 5000)
+	if not path.is_empty() and FileAccess.file_exists(path):
+		files.append(path)
+	elif path.is_empty() or not DirAccess.dir_exists_absolute(path):
+		return "Error: directory not found."
+	else:
+		_walk(path, true, files, 5000)
+	var extension := str(args.get("extension", "")).trim_prefix(".").to_lower()
 	var needle := query.to_lower()
 	var matches: Array[String] = []
 	for file in files:
@@ -440,6 +506,8 @@ static func _write_file(args: Dictionary) -> String:
 		return blocked
 	if not _is_text_file(path):
 		return "Error: Maxwell only writes text files (%s)." % ", ".join(TEXT_EXTENSIONS)
+	if is_unsaved(path):
+		return _unsaved_error(path)
 	var existed := FileAccess.file_exists(path)
 	var err := _save_text(path, str(args.get("content", "")))
 	if not err.is_empty():
@@ -458,6 +526,8 @@ static func _edit_file(args: Dictionary) -> String:
 		return "Error: file not found: %s" % path
 	if not _is_text_file(path):
 		return "Error: %s is not a text file." % path
+	if is_unsaved(path):
+		return _unsaved_error(path)
 	var old_text := str(args.get("old_text", ""))
 	var new_text := str(args.get("new_text", ""))
 	if old_text.is_empty():
@@ -482,6 +552,280 @@ static func _edit_file(args: Dictionary) -> String:
 
 
 ## Writes the file and tells the editor about it. Returns "" or an error.
+## Why a file cannot be deleted or moved (or moved there), or "" if it can.
+static func _file_op_blocked(path: String) -> String:
+	if path.is_empty():
+		return "Error: the path must be inside res://."
+	var blocked := _write_blocked(path)
+	if not blocked.is_empty():
+		return blocked
+	if path.to_lower() == "res://project.godot":
+		return "Error: project.godot is the project itself and cannot be deleted or moved."
+	for part in path.trim_prefix("res://").split("/"):
+		if part.begins_with("."):
+			return "Error: hidden files and folders cannot be deleted or moved."
+	if _is_sidecar(path):
+		return "Error: %s files belong to the file next to them and follow it. Delete or move that file instead." % path.get_extension()
+	return ""
+
+
+static func _delete_file(args: Dictionary) -> String:
+	var path := _clean_path(args.get("path", ""))
+	var blocked := _file_op_blocked(path)
+	if not blocked.is_empty():
+		return blocked
+	if DirAccess.dir_exists_absolute(path):
+		var dir := DirAccess.open(path)
+		if dir == null:
+			return "Error: could not open %s." % path
+		dir.include_hidden = true
+		if path == "res://" or not dir.get_files().is_empty() or not dir.get_directories().is_empty():
+			return "Error: %s is a folder with files in it. Delete the files first, one by one." % path
+		var removed := DirAccess.remove_absolute(path)
+		if removed != OK:
+			return "Error: could not delete %s (%s)." % [path, error_string(removed)]
+		_rescan()
+		return "Deleted the empty folder %s." % path
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: %s" % path
+
+	var closed := _close_scene_tab(path)
+	if not closed.is_empty():
+		return closed
+	var references := find_references(path)
+	var known := _backups.duplicate()
+	var files: Array[String] = [path]
+	for suffix: String in SIDECARS:
+		if FileAccess.file_exists(path + suffix):
+			files.append(path + suffix)
+	for file in files:
+		_remember(file)
+	for file in files:
+		var err := OS.move_to_trash(ProjectSettings.globalize_path(file))
+		if err != OK and file == path:
+			_backups = known
+			return "Error: %s could not be moved to the system trash (%s), so it was not deleted." % [path, error_string(err)]
+	EditorInterface.get_file_system_dock().file_removed.emit(path)
+	EditorInterface.get_resource_filesystem().update_file(path)
+	_rescan()
+	var result := "Moved %s to the system trash." % path
+	if not references.is_empty():
+		result += " These still refer to it and need fixing: %s." % ", ".join(references)
+	return result
+
+
+static func _move_file(args: Dictionary) -> String:
+	var path := _clean_path(args.get("path", ""))
+	var raw_target := str(args.get("new_path", "")).strip_edges()
+	var target := _clean_path(raw_target)
+	for each: String in [path, target]:
+		var blocked := _file_op_blocked(each)
+		if not blocked.is_empty():
+			return blocked
+	if DirAccess.dir_exists_absolute(path):
+		return "Error: %s is a folder. Move its files one by one." % path
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: %s" % path
+	if DirAccess.dir_exists_absolute(target) or raw_target.ends_with("/"):
+		target = target.path_join(path.get_file())
+	if FileAccess.file_exists(target):
+		return "Error: %s already exists." % target
+	if target.get_extension().to_lower() != path.get_extension().to_lower():
+		return "Error: the new path must keep the extension .%s." % path.get_extension()
+
+	# Scenes open in the editor are changed on disk and loaded again, which
+	# would throw away edits that were never saved.
+	var references := find_references(path)
+	for affected: String in [path] + references:
+		if is_unsaved(affected):
+			return _unsaved_error(affected)
+
+	var made := DirAccess.make_dir_recursive_absolute(target.get_base_dir())
+	if made != OK:
+		return "Error: could not create %s (%s)." % [target.get_base_dir(), error_string(made)]
+	var known := _backups.duplicate()
+	_remember(path)
+	_remember(target)
+	var err := DirAccess.rename_absolute(path, target)
+	if err != OK:
+		_backups = known
+		return "Error: could not move %s (%s)." % [path, error_string(err)]
+	for suffix: String in SIDECARS:
+		if FileAccess.file_exists(path + suffix):
+			_remember(path + suffix)
+			_remember(target + suffix)
+			DirAccess.rename_absolute(path + suffix, target + suffix)
+	_moves.append([path, target])
+	_relocate_in_editor(path, target)
+
+	# Point everything that used the old path at the new one.
+	var pattern := _path_pattern(path)
+	var updated: Array[String] = []
+	var to_check: Array[String] = [target + ".import"]
+	to_check.append_array(references)
+	for file in to_check:
+		if not file.begins_with("res://") or not FileAccess.file_exists(file) or not _write_blocked(file).is_empty():
+			continue
+		var text := FileAccess.get_file_as_string(file)
+		var changed := _replace_path(text, pattern, target)
+		if changed == text:
+			continue
+		_remember(file)
+		var out := FileAccess.open(file, FileAccess.WRITE)
+		if out == null:
+			continue
+		out.store_string(changed)
+		out.close()
+		if not _is_sidecar(file):
+			updated.append(file)
+	for setting in _settings_with(pattern):
+		_setting_backups.get_or_add(setting, ProjectSettings.get_setting(setting))
+		ProjectSettings.set_setting(setting, _replace_path(str(ProjectSettings.get_setting(setting)), pattern, target))
+		updated.append("project setting " + setting)
+	if not _setting_backups.is_empty():
+		ProjectSettings.save()
+	_sync_editor(PackedStringArray(updated))
+	_rescan()
+	var result := "Moved %s to %s." % [path, target]
+	if not updated.is_empty():
+		result += " Updated the path in: %s." % ", ".join(updated)
+	return result
+
+
+## Matches a res:// path, but not a longer one that starts the same way.
+static func _path_pattern(path: String) -> RegEx:
+	var escaped := ""
+	for character in path:
+		escaped += "\\" + character if character in "\\^$.|?*+()[]{}-" else character
+	return RegEx.create_from_string(escaped + "(?![\\w\\-/]|\\.\\w)")
+
+
+static func _replace_path(text: String, pattern: RegEx, new_path: String) -> String:
+	var out := ""
+	var last := 0
+	for found in pattern.search_all(text):
+		out += text.substr(last, found.get_start() - last) + new_path
+		last = found.get_end()
+	return out + text.substr(last)
+
+
+static func _settings_with(pattern: RegEx) -> Array[String]:
+	var names: Array[String] = []
+	for property in ProjectSettings.get_property_list():
+		var name := str(property["name"])
+		if property["type"] == TYPE_STRING and ProjectSettings.has_setting(name) and pattern.search(str(ProjectSettings.get_setting(name))):
+			names.append(name)
+	return names
+
+
+## The files (and project settings) that mention a file by its path or UID.
+static func find_references(raw_path: String) -> Array[String]:
+	var path := _clean_path(raw_path)
+	var out: Array[String] = []
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return out
+	var pattern := _path_pattern(path)
+	var uid := ResourceLoader.get_resource_uid(path)
+	var uid_text := ResourceUID.id_to_text(uid) if uid != ResourceUID.INVALID_ID else ""
+	var files: Array[String] = []
+	_walk("res://", true, files, 5000)
+	for file in files:
+		if file == path or file.ends_with("/") or not _is_text_file(file) or file == "res://project.godot":
+			continue
+		var text := FileAccess.get_file_as_string(file)
+		if pattern.search(text) or (not uid_text.is_empty() and uid_text in text):
+			out.append(file)
+	for setting in _settings_with(pattern):
+		out.append("project setting " + setting)
+	if not uid_text.is_empty():
+		for setting in _settings_with(RegEx.create_from_string(uid_text)):
+			out.append("project setting " + setting)
+	return out
+
+
+## Tells the running editor that a file now lives somewhere else: loaded
+## copies of it, its UID, open scenes and open scripts.
+static func _relocate_in_editor(old_path: String, new_path: String) -> void:
+	for root in EditorInterface.get_open_scene_roots():
+		if root and root.scene_file_path == old_path:
+			root.scene_file_path = new_path
+	if ResourceLoader.has_cached(old_path):
+		var cached := ResourceLoader.get_cached_ref(old_path)
+		if cached:
+			cached.take_over_path(new_path)
+	var uid := ResourceLoader.get_resource_uid(new_path)
+	if uid != ResourceUID.INVALID_ID and ResourceUID.has_id(uid):
+		ResourceUID.set_id(uid, new_path)
+	EditorInterface.get_file_system_dock().files_moved.emit(old_path, new_path)
+
+
+## Shows files that were just changed on disk in the tabs that have them
+## open. Without this the editor keeps the old text, and saving it would
+## undo the change.
+static func _sync_editor(paths: PackedStringArray) -> void:
+	for scene in EditorInterface.get_open_scenes():
+		if scene in paths and FileAccess.file_exists(scene) and not scene in EditorInterface.get_unsaved_scenes():
+			EditorInterface.reload_scene_from_path(scene)
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null:
+		return
+	script_editor.reload_open_files()
+	# That goes by the files' dates, which count whole seconds, so it misses a
+	# second change within the same one. Compare the text as well.
+	var editors := script_editor.get_open_script_editors().filter(func(editor: ScriptEditorBase) -> bool: return editor.get_class() == "ScriptTextEditor")
+	var scripts := script_editor.get_open_scripts()
+	if editors.size() != scripts.size():
+		return
+	for index in scripts.size():
+		var script: Script = scripts[index]
+		if not script.resource_path in paths or not FileAccess.file_exists(script.resource_path):
+			continue
+		var code := editors[index].get_base_editor() as CodeEdit
+		var text := FileAccess.get_file_as_string(script.resource_path).replace("\r\n", "\n")
+		if code == null or code.text == text or is_unsaved(script.resource_path):
+			continue
+		var line := code.get_caret_line()
+		script.source_code = text
+		script.reload(true)
+		code.text = text
+		code.tag_saved_version()
+		code.set_caret_line(mini(line, code.get_line_count() - 1))
+
+
+## Whether a file is open in the editor with changes the user has not saved.
+static func is_unsaved(path: String) -> bool:
+	if path in EditorInterface.get_unsaved_scenes():
+		return true
+	var script_editor := EditorInterface.get_script_editor()
+	return script_editor != null and path in script_editor.get_unsaved_files()
+
+
+static func _unsaved_error(path: String) -> String:
+	if path.get_extension().to_lower() in ["tscn", "scn"]:
+		return "Error: %s is open in the editor with unsaved changes, which this would overwrite. Save it first (open_scene, then save_scene) and try again." % path
+	return "Error: the user has unsaved changes in %s in the script editor, which this would overwrite. Ask them to save the file (Ctrl+S) and try again." % path
+
+
+## Closes a scene's tab (if it is open) before its file goes away, so the editor does not
+## write it back. Returns an error when that would lose unsaved edits.
+static func _close_scene_tab(path: String) -> String:
+	if is_unsaved(path):
+		return _unsaved_error(path)
+	if not path in EditorInterface.get_open_scenes():
+		return ""
+	var root := EditorInterface.get_edited_scene_root()
+	var current := root.scene_file_path if root else ""
+	if current != path:
+		EditorInterface.open_scene_from_path(path)
+		root = EditorInterface.get_edited_scene_root()
+		if root == null or root.scene_file_path != path:
+			return "Error: %s is open in the editor and could not be closed. Ask the user to close its tab." % path
+	EditorInterface.close_scene()
+	if current != path and not current.is_empty():
+		EditorInterface.open_scene_from_path(current)
+	return ""
+
+
 static func _save_text(path: String, content: String) -> String:
 	var dir := path.get_base_dir()
 	if not DirAccess.dir_exists_absolute(dir):
@@ -494,6 +838,7 @@ static func _save_text(path: String, content: String) -> String:
 		return "Error: could not write %s (%s)." % [path, error_string(FileAccess.get_open_error())]
 	file.store_string(content)
 	file.close()
+	_sync_editor([path])
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs:
 		fs.update_file(path)
@@ -506,11 +851,17 @@ static func _save_text(path: String, content: String) -> String:
 static func _check_script(path: String) -> String:
 	if path.get_extension().to_lower() != "gd":
 		return ""
+	# This copy has no path, so to the parser its class_name would clash with
+	# the real script's. Leave the name out, keeping the line numbers.
+	var class_line := RegEx.create_from_string("(?m)^([^#\\n]*?)\\bclass_name[ \\t]+\\w+")
 	var script := GDScript.new()
-	script.source_code = FileAccess.get_file_as_string(path)
+	script.source_code = class_line.sub(FileAccess.get_file_as_string(path), "$1")
 	if script.reload() == OK:
 		return " The script parses without errors."
-	var errors := _parse_errors(path)
+	var check := _parse_errors(path)
+	var errors: PackedStringArray = check["errors"]
+	if errors.is_empty() and check["ran"]:
+		return " The script parses without errors."
 	if errors.is_empty():
 		return " WARNING: the script has a parse error, but its details could not be read. Re-read the file, look for the mistake and fix it."
 	return " WARNING: the script has errors, fix them:\n%s" % "\n".join(errors)
@@ -519,10 +870,12 @@ static func _check_script(path: String) -> String:
 ## The parser only reports that it failed, not why: its messages go to the
 ## Output panel. To get them, run the engine's own script check in a separate
 ## headless process and read what it prints. Takes a fraction of a second.
-static func _parse_errors(path: String) -> PackedStringArray:
+##
+## Returns {errors, ran}; `ran` is false when the check could not be done.
+static func _parse_errors(path: String) -> Dictionary:
 	var output: Array = []
 	var args := ["--headless", "--path", ProjectSettings.globalize_path("res://"), "--check-only", "--script", path]
-	OS.execute(OS.get_executable_path(), args, output, true)
+	var exit_code := OS.execute(OS.get_executable_path(), args, output, true)
 	var errors := PackedStringArray()
 	var message := ""
 	var location := RegEx.create_from_string("\\((res://[^:\\)]+):(\\d+)\\)")
@@ -532,6 +885,11 @@ static func _parse_errors(path: String) -> PackedStringArray:
 			message = line.trim_prefix("SCRIPT ERROR:").strip_edges().trim_prefix("Parse Error:").strip_edges()
 		elif line.begins_with("at:") and not message.is_empty():
 			var found := location.search(line)
+			# That process does not load the project's autoloads.
+			var unknown := message.get_slice("Identifier not found: ", 1) if "Identifier not found: " in message else ""
+			if not unknown.is_empty() and ProjectSettings.has_setting("autoload/" + unknown):
+				message = ""
+				continue
 			var entry := message
 			if found:
 				entry = "%s line %s: %s" % [found.get_string(1), found.get_string(2), message]
@@ -540,7 +898,7 @@ static func _parse_errors(path: String) -> PackedStringArray:
 			message = ""
 		if errors.size() >= 20:
 			break
-	return errors
+	return {"errors": errors, "ran": exit_code != -1}
 
 
 # --- Class reference --------------------------------------------------------
@@ -1086,6 +1444,49 @@ static func _get_game_output(args: Dictionary) -> String:
 	return out + ":\n" + "\n".join(lines.slice(skipped))
 
 
+static func game_log_path() -> String:
+	if not bool(ProjectSettings.get_setting_with_override("debug/file_logging/enable_file_logging")):
+		return ""
+	return str(ProjectSettings.get_setting("debug/file_logging/log_path", "user://logs/godot.log"))
+
+
+## The errors in a game's log that point at the project, without repeats, as
+## {text, path, line, block, count}. Engine messages with no link to a
+## project file (leaks at exit, driver trouble) are left out.
+static func parse_game_errors(log_text: String) -> Array:
+	var header := RegEx.create_from_string("^(?:USER )?(SCRIPT ERROR|SHADER ERROR|ERROR|WARNING|SCRIPT WARNING): (.*)$")
+	var location := RegEx.create_from_string("\\((res://[^\\s)]+):(\\d+)\\)")
+	var blocks: Array = []
+	var current := {}
+	for line in log_text.replace("\r\n", "\n").split("\n"):
+		var found := header.search(line)
+		if found:
+			current = {"kind": found.get_string(1), "text": found.get_string(2), "path": "", "line": 0, "block": line, "count": 1}
+			blocks.append(current)
+		elif not current.is_empty() and line.begins_with("   "):
+			current["block"] += "\n" + line
+			var place := location.search(line)
+			if place and str(current["path"]).is_empty():
+				current["path"] = place.get_string(1)
+				current["line"] = int(place.get_string(2))
+		else:
+			current = {}
+	var errors: Array = []
+	var seen := {}
+	for block: Dictionary in blocks:
+		if "WARNING" in str(block["kind"]):
+			continue
+		if block["kind"] == "ERROR" and str(block["path"]).is_empty() and not "res://" in str(block["text"]):
+			continue
+		var key := "%s|%s|%d" % [block["text"], block["path"], block["line"]]
+		if seen.has(key):
+			seen[key]["count"] += 1
+			continue
+		seen[key] = block
+		errors.append(block)
+	return errors
+
+
 static func _add_input_action(args: Dictionary) -> String:
 	var action := str(args.get("action", "")).strip_edges()
 	if action.is_empty() or " " in action or "/" in action:
@@ -1172,6 +1573,25 @@ static func encode_image(image: Image) -> Dictionary:
 	if image.get_format() != Image.FORMAT_RGB8:
 		image.convert(Image.FORMAT_RGB8)
 	return {"jpeg": image.save_jpg_to_buffer(0.85), "size": image.get_size()}
+
+
+## Like encode_image, for a picture the user attached: transparent parts are
+## laid over gray, since JPEG has no transparency.
+static func encode_user_image(image: Image) -> Dictionary:
+	if image == null or image.is_empty():
+		return {"error": "the picture is empty."}
+	if image.is_compressed() and image.decompress() != OK:
+		return {"error": "the picture is in a format that cannot be read."}
+	image.clear_mipmaps()
+	# Some programs copy pictures with every pixel marked transparent; those
+	# are meant to be seen, so their alpha is simply dropped.
+	if image.detect_alpha() != Image.ALPHA_NONE and image.get_used_rect().has_area():
+		image.convert(Image.FORMAT_RGBA8)
+		var backdrop := Image.create_empty(image.get_width(), image.get_height(), false, Image.FORMAT_RGBA8)
+		backdrop.fill(Color(0.5, 0.5, 0.5))
+		backdrop.blend_rect(image, Rect2i(Vector2i.ZERO, image.get_size()), Vector2i.ZERO)
+		image = backdrop
+	return encode_image(image)
 
 
 ## Turns the search endpoint's JSON into text for the model.

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.6.0
+
+### New
+
+- **Sub-agents.** Maxwell can hand a long, self-contained task to a sub-agent
+  with a context of its own, which reports back when it is done, so the job
+  does not fill up the main conversation. Sub-agents run on DeepSeek V4.1
+  Flash by default; the model, and whether they are used at all, are in the
+  settings. Their steps are listed under the call that started them, they ask
+  for the same approvals, and their file changes are part of the turn's Revert.
+- **Fix this error.** When a game you run hits an error, a notice shows it with
+  a link to the line and a button that sends it to Maxwell with its call stack.
+- **Pictures in your messages.** Attach files, paste with Ctrl+V or drag them
+  from the FileSystem dock. Dragging any other file writes its path. Pictures
+  are saved with the chat.
+- **Deleting and moving files.** Deleted files go to the system trash, and the
+  approval says what still uses them. Moving or renaming a file updates the
+  scenes, resources, scripts and project settings that refer to it. Both are
+  part of the turn's Revert.
+- **Colored diffs.** File changes are shown with added and removed lines tinted
+  and GDScript highlighted, when approving and afterwards by clicking the row.
+- **Links.** Project paths in answers (`res://player.gd:12`) open the file at
+  that line. Tool rows have a button that opens the file or selects the node.
+- Code blocks are highlighted in the editor's own colors, with Copy and Insert
+  at cursor.
+- The pictures Maxwell takes are shown in the chat; click one to enlarge it.
+- After a turn, a card lists the files it changed, next to the Revert button,
+  with how many actions it took and how long.
+- A line above the message box says what Maxwell sees: the open scene, the
+  selected nodes, the open script and whether code is selected.
+- Starter prompts on an empty chat, a bar showing how full the context is, a
+  button to jump to the latest message, and more compact tool rows with icons.
+
+### Fixed
+
+- Editing a script that has a `class_name` no longer reports a parse error that
+  is not there, and scripts that use autoloads are checked correctly.
+- Scripts and scenes open in the editor are refreshed when Maxwell changes or
+  reverts them. Before, saving the old tab could undo the change.
+- Files with unsaved changes in the editor are left alone: Maxwell asks for them
+  to be saved first instead of writing over them.
+- Without a connection, each attempt gives up after 10 seconds instead of 30.
+- Searching in a single file works.
+- The plugin's own folder is protected from edits whatever the upper and lower
+  case of the path, which Windows and macOS ignore.
+- The dock is no longer partly translated by the editor.
+
 ## 0.5.0
 
 First public release.

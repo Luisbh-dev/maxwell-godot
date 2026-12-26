@@ -9,12 +9,21 @@ static var _inline_code: RegEx = RegEx.create_from_string("`([^`\\n]+)`")
 static var _link: RegEx = RegEx.create_from_string("\\[lb\\]([^\\]\\n]+)\\]\\((https?://[^\\s\\)]+)\\)")
 static var _heading: RegEx = RegEx.create_from_string("^(#{1,6})\\s+(.*)$")
 static var _bullet: RegEx = RegEx.create_from_string("^(\\s*)[-\\*\\+]\\s+(.*)$")
+## A project path, optionally with a line number: res://player.gd:12
+static var _res_path: RegEx = RegEx.create_from_string("res://[\\w\\-./]*[\\w\\-/](?::\\d+)?")
+
+const CodeView := preload("res://addons/maxwell/ui/code_view.gd")
 
 
-static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)) -> String:
+## `code_blocks`, when given, is filled with the text of each fenced block,
+## and each block gets "copy:N" and "insert:N" links for the caller to handle.
+## Project paths become links whose target is the path itself.
+static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0), code_blocks: Variant = null) -> String:
 	var color := code_color.to_html(false)
 	var out: Array[String] = []
 	var in_code := false
+	var language := ""
+	var code: Array[String] = []
 	var table: Array = []
 	for raw_line in markdown.replace("\r\n", "\n").split("\n"):
 		var line := raw_line.replace("[", "[lb]")
@@ -28,10 +37,14 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 			table = []
 		if raw_line.strip_edges().begins_with("```"):
 			in_code = not in_code
-			out.append("[bgcolor=#00000050][code]" if in_code else "[/code][/bgcolor]")
+			if in_code:
+				language = raw_line.strip_edges().trim_prefix("```")
+				code = []
+			else:
+				out.append(_code_block(language, code, color, code_blocks))
 			continue
 		if in_code:
-			out.append(line)
+			code.append(raw_line)
 			continue
 
 		var heading := _heading.search(line)
@@ -48,9 +61,23 @@ static func to_bbcode(markdown: String, code_color: Color = Color(0.6, 0.8, 1.0)
 	if not table.is_empty():
 		out.append(_table(table, color))
 	if in_code:
-		out.append("[/code][/bgcolor]")
-	# The fence markers took a line each; glue them to the code they wrap.
-	return "\n".join(out).replace("[code]\n", "[code]").replace("\n[/code]", "[/code]")
+		# Still being written: show what there is, without the links.
+		out.append(_code_block(language, code, color, null))
+	return "\n".join(out)
+
+
+static func _code_block(language: String, code: Array[String], color: String, code_blocks: Variant) -> String:
+	var text := "\n".join(code)
+	var body := CodeView.highlight(text) if CodeView.looks_like_gdscript(language, text) else CodeView.escape(text)
+	var header := ""
+	if typeof(code_blocks) == TYPE_ARRAY:
+		var index: int = code_blocks.size()
+		code_blocks.append(text)
+		var label := language.strip_edges() if not language.strip_edges().is_empty() else "code"
+		header = "[font_size=11][color=#ffffff80]%s   [/color][color=#%s][url=copy:%d]Copy[/url]   [url=insert:%d]Insert at cursor[/url][/color][/font_size]\n" % [CodeView.escape(label), color, index, index]
+	# A one-cell table, so the background is a solid block and not a strip
+	# behind each line.
+	return "%s[table=1][cell expand=1 bg=#00000050 padding=8,6,8,6][code]%s[/code][/cell][/table]" % [header, body]
 
 
 static func _inline(line: String, color: String) -> String:
@@ -61,13 +88,19 @@ static func _inline(line: String, color: String) -> String:
 	for found in _inline_code.search_all(line):
 		result += line.substr(last, found.get_start() - last)
 		result += "\u0001%d\u0001" % spans.size()
-		spans.append("[color=#%s][code]%s[/code][/color]" % [color, found.get_string(1)])
+		var span := "[color=#%s][code]%s[/code][/color]" % [color, found.get_string(1)]
+		var target := found.get_string(1).replace("[lb]", "[")
+		var path := _res_path.search(target)
+		if path and path.get_string() == target:
+			span = "[url=%s]%s[/url]" % [target, span]
+		spans.append(span)
 		last = found.get_end()
 	result += line.substr(last)
 
 	result = _bold.sub(result, "[b]$1[/b]", true)
 	result = _italic.sub(result, "[i]$1[/i]", true)
 	result = _link.sub(result, "[url=$2]$1[/url]", true)
+	result = _res_path.sub(result, "[url=$0]$0[/url]", true)
 	for i in spans.size():
 		result = result.replace("\u0001%d\u0001" % i, spans[i])
 	return result
