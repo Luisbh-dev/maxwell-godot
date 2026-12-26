@@ -74,7 +74,7 @@ Maxwell is written entirely in GDScript, has no dependencies and adds nothing to
 | Screenshot 4 | `screenshots/04-fixed.png` |
 | Icon | `icon.svg`, `icon-256.png`, `icon-512.png` |
 
-The store asks for 16:9 pictures of at least 1280x720 and at most 600 KB, uploaded one at a time. The screenshots are from a real session with MiniMax M4 in Godot 4.7.2, not mock-ups. The requests in them were "Give the player a double jump: a second jump in the air, once until it lands again. Then look at the level and tell me if the top platform can now be reached straight from the floor." and the Fix this error button on a script with a mistake planted for the picture.
+The store asks for 16:9 pictures of at least 1280x720 and at most 600 KB, uploaded one at a time with a Save after each: of several added together, only one is kept. The screenshots are from a real session with MiniMax M4 in Godot 4.7.2, not mock-ups. The requests in them were "Give the player a double jump: a second jump in the air, once until it lands again. Then look at the level and tell me if the top platform can now be reached straight from the floor." and the Fix this error button on a script with a mistake planted for the picture.
 
 ## Version
 
