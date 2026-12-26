@@ -98,10 +98,22 @@ Using the API costs money or plan quota. That is between you and MiniMax.
 
 ## Installation
 
-1. Copy the `addons/maxwell` folder into your project's `addons` folder.
-2. Open **Project > Project Settings > Plugins** and enable **Maxwell**.
-3. The **Maxwell** dock appears next to the Inspector. Paste your MiniMax API
+You do not need the Godot Asset Store. To install Maxwell by hand:
+
+1. Download `maxwell-<version>.zip` from the
+   [latest release](https://github.com/Luisbh-dev/maxwell-godot/releases/latest)
+   (the file under **Assets**, not "Source code").
+2. Extract it into the root of your project, the folder that has
+   `project.godot`. The ZIP already contains `addons/maxwell`, so you should end
+   up with `addons/maxwell/plugin.cfg`.
+3. Open the project in Godot, go to **Project > Project Settings > Plugins** and
+   enable **Maxwell**.
+4. The **Maxwell** dock appears next to the Inspector. Paste your MiniMax API
    key in the field it shows and press Save.
+
+To update, close the project, delete the `addons/maxwell` folder and extract the
+new ZIP in its place. Your key, settings and chats are kept elsewhere, so they
+stay.
 
 The key is saved in your editor settings on your computer, not in the project,
 so it does not end up in version control. You can set the `MINIMAX_API_KEY`
