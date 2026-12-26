@@ -12,6 +12,11 @@ with an M Plan key the dock shows how much of your allowance is left.
 Maxwell is an early release. It is written entirely in GDScript, has no
 dependencies and adds nothing to your exported game.
 
+[![Watch the Maxwell presentation video on YouTube](store/video-thumbnail.jpg)](https://www.youtube.com/watch?v=FMR_vGf0alI)
+
+**[Watch the video on YouTube](https://www.youtube.com/watch?v=FMR_vGf0alI)**
+(2:24, in English): a tour of Maxwell and a short demo in the Godot editor.
+
 ## What it can do
 
 - **Scripts and files**: list, read, search, create and edit text files in the
